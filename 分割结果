@@ -1,0 +1,321 @@
+
+import os
+import numpy as np
+import tifffile
+import matplotlib.pyplot as plt
+import matplotlib.patheffects as path_effects
+
+from scipy.ndimage import distance_transform_edt
+from matplotlib import cm
+
+
+# =========================================================
+# 1. 路径设置
+# =========================================================
+
+depth_path = r"D:\data\depth.tiff"
+
+mask_dir = r"D:\data\masks"
+
+save_dir = r"D:\data\output"
+os.makedirs(save_dir, exist_ok=True)
+
+save_path = os.path.join(
+    save_dir,
+    "depth_segmentation_statistics.png"
+)
+
+
+# =========================================================
+# 2. 参数设置
+# =========================================================
+
+# 深度有效值必须大于0
+MIN_DEPTH = 0
+
+# 深度图显示范围
+# None表示自动使用有效深度的1%和99%分位数
+DISPLAY_MIN = None
+DISPLAY_MAX = None
+
+# 轮廓线宽度
+CONTOUR_WIDTH = 2
+
+# 标注字体大小
+FONT_SIZE = 8
+
+# 是否显示中心点
+SHOW_CENTER = True
+
+
+# =========================================================
+# 3. 读取深度图
+# =========================================================
+
+depth = tifffile.imread(depth_path)
+depth = np.squeeze(depth).astype(np.float32)
+
+H, W = depth.shape
+
+print("深度图尺寸:", depth.shape)
+
+
+# =========================================================
+# 4. 获取所有Mask文件
+# =========================================================
+
+mask_files = sorted([
+    f for f in os.listdir(mask_dir)
+    if f.lower().endswith((".tif", ".tiff"))
+])
+
+print("Mask数量:", len(mask_files))
+
+
+# =========================================================
+# 5. 深度图显示范围
+# =========================================================
+
+valid_depth = depth[
+    np.isfinite(depth) & (depth > MIN_DEPTH)
+]
+
+if len(valid_depth) == 0:
+    raise ValueError("深度图中没有有效深度值")
+
+if DISPLAY_MIN is None:
+    DISPLAY_MIN = np.percentile(valid_depth, 1)
+
+if DISPLAY_MAX is None:
+    DISPLAY_MAX = np.percentile(valid_depth, 99)
+
+
+# =========================================================
+# 6. 创建绘图
+# =========================================================
+
+fig, ax = plt.subplots(figsize=(18, 11))
+
+im = ax.imshow(
+    depth,
+    cmap="turbo",
+    vmin=DISPLAY_MIN,
+    vmax=DISPLAY_MAX
+)
+
+cbar = plt.colorbar(im, ax=ax, fraction=0.035, pad=0.02)
+cbar.set_label("Depth (m)", fontsize=12)
+
+colors = cm.get_cmap("tab20", max(len(mask_files), 1))
+
+
+# =========================================================
+# 7. 逐个Mask计算指标并绘制
+# =========================================================
+
+statistics = []
+
+for idx, mask_name in enumerate(mask_files):
+
+    mask_path = os.path.join(mask_dir, mask_name)
+
+    mask = tifffile.imread(mask_path)
+    mask = np.squeeze(mask)
+
+    if mask.shape != depth.shape:
+        raise ValueError(
+            f"{mask_name}尺寸不一致: "
+            f"Mask={mask.shape}, Depth={depth.shape}"
+        )
+
+    # -----------------------------------------------------
+    # 7.1 二值化Mask
+    # -----------------------------------------------------
+
+    binary_mask = mask > 0
+
+    if not np.any(binary_mask):
+        print(f"{mask_name}: 空Mask，跳过")
+        continue
+
+    # -----------------------------------------------------
+    # 7.2 计算有效深度
+    # -----------------------------------------------------
+
+    valid = (
+        binary_mask &
+        np.isfinite(depth) &
+        (depth > MIN_DEPTH)
+    )
+
+    values = depth[valid]
+
+    if len(values) == 0:
+        print(f"{mask_name}: 没有有效深度，跳过")
+        continue
+
+    # 平均值
+    mean_depth = np.mean(values)
+
+    # 中位数
+    median_depth = np.median(values)
+
+    # -----------------------------------------------------
+    # 7.3 形态学中心
+    # -----------------------------------------------------
+
+    # 欧氏距离变换，寻找Mask内部距离边界最远的位置
+    distance_map = distance_transform_edt(binary_mask)
+
+    center_y, center_x = np.unravel_index(
+        np.argmax(distance_map),
+        distance_map.shape
+    )
+
+    # 读取形态学中心位置的深度
+    center_depth = depth[center_y, center_x]
+
+    if (
+        not np.isfinite(center_depth)
+        or center_depth <= MIN_DEPTH
+    ):
+        center_depth = np.nan
+
+    # -----------------------------------------------------
+    # 7.4 保存统计数据
+    # -----------------------------------------------------
+
+    statistics.append({
+        "mask": mask_name,
+        "mean": mean_depth,
+        "median": median_depth,
+        "center_depth": center_depth,
+        "center_y": center_y,
+        "center_x": center_x,
+        "valid_count": len(values)
+    })
+
+    # -----------------------------------------------------
+    # 7.5 绘制Mask轮廓
+    # -----------------------------------------------------
+
+    color = colors(idx)
+
+    ax.contour(
+        binary_mask.astype(np.float32),
+        levels=[0.5],
+        colors=[color],
+        linewidths=CONTOUR_WIDTH
+    )
+
+    # -----------------------------------------------------
+    # 7.6 绘制形态学中心
+    # -----------------------------------------------------
+
+    if SHOW_CENTER:
+        ax.scatter(
+            center_x,
+            center_y,
+            s=35,
+            color=[color],
+            marker="x",
+            linewidths=2,
+            zorder=5
+        )
+
+    # -----------------------------------------------------
+    # 7.7 标注三个指标
+    # -----------------------------------------------------
+
+    label = (
+        f"{os.path.splitext(mask_name)[0]}\n"
+        f"Mean: {mean_depth:.3f} m\n"
+        f"Median: {median_depth:.3f} m\n"
+        f"Center: {center_depth:.3f} m"
+        if np.isfinite(center_depth)
+        else
+        f"{os.path.splitext(mask_name)[0]}\n"
+        f"Mean: {mean_depth:.3f} m\n"
+        f"Median: {median_depth:.3f} m\n"
+        f"Center: N/A"
+    )
+
+    text = ax.annotate(
+        label,
+        xy=(center_x, center_y),
+        xytext=(8, -8),
+        textcoords="offset points",
+        fontsize=FONT_SIZE,
+        color=color,
+        weight="bold",
+        ha="left",
+        va="top",
+        zorder=10
+    )
+
+    # 给文字加黑色描边，提高在深度图上的可读性
+    text.set_path_effects([
+        path_effects.Stroke(
+            linewidth=2.5,
+            foreground="black"
+        ),
+        path_effects.Normal()
+    ])
+
+    print(
+        f"{mask_name} | "
+        f"Mean={mean_depth:.4f} | "
+        f"Median={median_depth:.4f} | "
+        f"Center={center_depth:.4f}"
+    )
+
+
+# =========================================================
+# 8. 设置图像和保存
+# =========================================================
+
+ax.set_title(
+    "Depth Map with Segmentation Statistics",
+    fontsize=16
+)
+
+ax.set_xlabel("X (pixel)")
+ax.set_ylabel("Y (pixel)")
+
+ax.set_xlim(0, W - 1)
+ax.set_ylim(H - 1, 0)
+
+plt.tight_layout()
+
+plt.savefig(
+    save_path,
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.show()
+plt.close()
+
+
+# =========================================================
+# 9. 保存统计表
+# =========================================================
+
+import pandas as pd
+
+df = pd.DataFrame(statistics)
+
+csv_path = os.path.join(
+    save_dir,
+    "depth_statistics.csv"
+)
+
+df.to_csv(
+    csv_path,
+    index=False,
+    encoding="utf-8-sig"
+)
+
+print("\n全部完成！")
+print("PNG:", save_path)
+print("CSV:", csv_path)
