@@ -1,0 +1,100 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+# 统计总点数
+sum_count = np.sum(total_count)
+
+# 保存绘图数据
+depth_labels = []
+depth_centers = []
+mae_values = []
+ratio_values = []
+
+print("\n========== 各个深度的平均 L1 误差 ==========")
+
+for j in range(len(edges) - 1):
+
+    low = edges[j]
+    high = edges[j + 1]
+
+    if total_count[j] > 0:
+
+        mae = total_error[j] / total_count[j]
+        ratio = total_count[j] / sum_count * 100
+
+        # 保留原来的文字输出
+        print(
+            f"{low:.1f}-{high:.1f}m | "
+            f"平均L1: {mae:.4f}m | "
+            f"该段点数占比: {ratio:.2f}%"
+        )
+
+        # 保存绘图数据
+        depth_labels.append(f"{low:.1f}-{high:.1f}")
+        depth_centers.append((low + high) / 2)
+        mae_values.append(mae)
+        ratio_values.append(ratio)
+
+    else:
+        print(
+            f"{low:.1f}-{high:.1f}m | "
+            f"无有效点"
+        )
+
+
+# ==================================================
+# 图1：L1误差与深度区间
+# ==================================================
+
+plt.figure(figsize=(12, 5))
+
+plt.plot(
+    depth_centers,
+    mae_values,
+    marker='o',
+    markersize=3,
+    linewidth=1.5
+)
+
+plt.xlabel("Depth (m)", fontsize=12)
+plt.ylabel("Mean L1 Error (m)", fontsize=12)
+plt.title("Mean L1 Error vs Depth", fontsize=14)
+
+plt.xticks(
+    depth_centers[::max(1, len(depth_centers)//15)],
+    depth_labels[::max(1, len(depth_labels)//15)],
+    rotation=45
+)
+
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.tight_layout()
+plt.show()
+
+
+# ==================================================
+# 图2：点数占比与深度区间
+# ==================================================
+
+plt.figure(figsize=(12, 5))
+
+plt.plot(
+    depth_centers,
+    ratio_values,
+    marker='o',
+    markersize=3,
+    linewidth=1.5
+)
+
+plt.xlabel("Depth (m)", fontsize=12)
+plt.ylabel("Point Ratio (%)", fontsize=12)
+plt.title("Point Ratio vs Depth", fontsize=14)
+
+plt.xticks(
+    depth_centers[::max(1, len(depth_centers)//15)],
+    depth_labels[::max(1, len(depth_labels)//15)],
+    rotation=45
+)
+
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.tight_layout()
+plt.show()
