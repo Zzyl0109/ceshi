@@ -1,0 +1,81 @@
+values = psfs_selected.reshape(B, num_points, -1)
+
+result_outside = (
+    values * weights_norm.unsqueeze(-1)
+).sum(dim=1)
+
+result = result_outside.clone()
+
+
+
+
+
+
+values = psfs_selected.reshape(B, num_points, -1)
+
+result = torch.empty(
+    (B, K * K),
+    device=device,
+    dtype=dtype
+)
+
+# 先保留原来的距离加权结果，作为数值稳定的备用结果
+result_outside = (
+    values * weights_norm.unsqueeze(-1)
+).sum(dim=1)
+
+result[:] = result_outside
+
+
+
+
+
+
+outside_idx = torch.where(~is_inside)[0]
+
+if outside_idx.numel() > 0:
+
+    dx = dx_raw[outside_idx]
+    dy = dy_raw[outside_idx]
+
+    local_dist = dist_selected[outside_idx]
+    local_weights = weights[outside_idx]
+    local_values = values[outside_idx]
+
+    scale = local_dist[:, -1:].clamp_min(1e-6)
+
+    x = dx / scale
+    y = dy / scale
+
+    # 二次多项式：6个系数
+    A = torch.stack([
+        torch.ones_like(x),
+        x,
+        y,
+        x * x,
+        x * y,
+        y * y
+    ], dim=-1)
+
+    Aw = A * local_weights.unsqueeze(-1)
+
+    ATA = A.transpose(1, 2) @ Aw
+
+    ATV = A.transpose(1, 2) @ (
+        local_values * local_weights.unsqueeze(-1)
+    )
+
+    eye = torch.eye(
+        6, device=device, dtype=dtype
+    ).unsqueeze(0)
+
+    ATA = ATA + ridge * eye
+
+    coeff = torch.linalg.solve(ATA, ATV)
+
+    # 目标点位于坐标原点，取常数项
+    result[outside_idx] = coeff[:, 0, :]
+
+
+
+return result.reshape(B, K, K)
