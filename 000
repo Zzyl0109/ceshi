@@ -1,4 +1,56 @@
 
+# ================= 三个指标分别进行全局 Top 5 =================
+
+# all_scores:
+# (mix, depth, idx, center, acf, corr)
+
+# 分别排序
+top5_acf = sorted(
+    all_scores,
+    key=lambda x: x[4],
+    reverse=True
+)[:5]
+
+top5_corr = sorted(
+    all_scores,
+    key=lambda x: x[5],
+    reverse=True
+)[:5]
+
+top5_mix = sorted(
+    all_scores,
+    key=lambda x: x[0],
+    reverse=True
+)[:5]
+
+
+def print_top5(title, results):
+
+    print("\n" + "=" * 55)
+    print(f"          {title}")
+    print("=" * 55)
+
+    for rank, item in enumerate(results, 1):
+
+        mix_score, depth, idx, center, acf_score, corr_score = item
+
+        print(
+            f"\nTop {rank}\n"
+            f"Depth: {depth:.1f} m\n"
+            f"Index: {idx}\n"
+            f"Center: {center}\n"
+            f"ACF: {acf_score:.6f}\n"
+            f"Corr: {corr_score:.6f}\n"
+            f"Mix: {mix_score:.6f}"
+        )
+
+
+print_top5("GLOBAL ACF TOP 5", top5_acf)
+
+print_top5("GLOBAL CORR TOP 5", top5_corr)
+
+print_top5("GLOBAL MIX TOP 5", top5_mix)
+
 import numpy as np
 from tifffile import imread
 
