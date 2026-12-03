@@ -1,0 +1,180 @@
+
+import numpy as np
+from tifffile import imread
+
+
+def norm_sanban(x):
+    corner_mean = (
+        x[0, 0] + x[0, -1] +
+        x[-1, 0] + x[-1, -1]
+    ) / 4.0
+
+    val = 2.0 * 1e-5 / corner_mean
+    psf = x * val
+    psf = np.clip(psf - 2e-5, 0, 200)
+
+    return psf.astype(np.float32)
+
+
+def pearson_batch(a, b):
+
+    a = a.reshape(a.shape[0], -1)
+    b = b.reshape(-1)
+
+    a = a - a.mean(axis=1, keepdims=True)
+    b = b - b.mean()
+
+    numerator = np.sum(a * b[None, :], axis=1)
+
+    denominator = (
+        np.sqrt(np.sum(a ** 2, axis=1)) *
+        np.sqrt(np.sum(b ** 2))
+    )
+
+    return np.divide(
+        numerator,
+        denominator,
+        out=np.zeros(a.shape[0], dtype=np.float64),
+        where=denominator > 1e-12
+    )
+
+
+def ACF_score_batch(pred, gt_acf):
+
+    pred_fft = np.fft.fft2(pred, axes=(-2, -1))
+
+    pred_acf = np.fft.ifft2(
+        np.abs(pred_fft) ** 2,
+        axes=(-2, -1)
+    ).real
+
+    pred_acf = np.fft.fftshift(
+        pred_acf, axes=(-2, -1)
+    )
+
+    return pearson_batch(pred_acf, gt_acf)
+
+
+# ================= GT =================
+
+y_gt = 0
+x_gt = 0
+
+gt = imread(
+    r"D:\biaoding_data\0915标定-100帧均值\3.5m_120ms.tiff"
+).astype(np.float32)
+
+sanban_gt = gt[
+    y_gt - 16 + 1:y_gt + 16,
+    x_gt - 16 + 1:x_gt + 16
+]
+
+psf_gt = norm_sanban(sanban_gt)
+
+gt_fft = np.fft.fft2(psf_gt)
+
+gt_acf = np.fft.ifft2(
+    np.abs(gt_fft) ** 2
+).real
+
+gt_acf = np.fft.fftshift(gt_acf)
+
+
+# ================= 遍历深度 =================
+
+c_depths = np.arange(2.7, 6.9 + 1e-3, 0.1)
+
+batch_size = 128
+
+# 保存所有深度、所有中心的评分
+all_scores = []
+
+for depth in c_depths:
+
+    file_path = rf"D:\1126黑底捣心散射90度\{depth:.1f}m.npz"
+
+    image = np.load(file_path)
+
+    c = image['centers']
+    s = image['sanbans']
+
+    n = len(c)
+
+    acf = np.zeros(n, dtype=np.float32)
+    corr = np.zeros(n, dtype=np.float32)
+
+    for start in range(0, n, batch_size):
+
+        end = min(start + batch_size, n)
+
+        batch_s = np.asarray(
+            s[start:end], dtype=np.float32
+        ).copy()
+
+        # 每个散斑独立归一化
+        for k in range(len(batch_s)):
+            batch_s[k] = norm_sanban(batch_s[k])
+
+        # 批量计算两个指标
+        acf[start:end] = ACF_score_batch(
+            batch_s, gt_acf
+        )
+
+        corr[start:end] = pearson_batch(
+            batch_s, psf_gt
+        )
+
+    mix = 0.5 * acf + 0.5 * corr
+
+    # 保存当前深度所有点的评分
+    for idx in range(n):
+        all_scores.append((
+            float(mix[idx]),
+            float(depth),
+            idx,
+            c[idx].copy(),
+            float(acf[idx]),
+            float(corr[idx])
+        ))
+
+    # ================= 每个深度 Top 5 =================
+
+    top5 = np.argsort(mix)[-5:][::-1]
+
+    print(f"\n========== Depth: {depth:.1f} m ==========")
+
+    for rank, idx in enumerate(top5, 1):
+
+        print(
+            f"Top {rank} | "
+            f"Index: {idx} | "
+            f"Center: {c[idx]} | "
+            f"ACF: {acf[idx]:.6f} | "
+            f"Corr: {corr[idx]:.6f} | "
+            f"Mix: {mix[idx]:.6f}"
+        )
+
+    image.close()
+
+
+# ================= 所有深度全局 Top 5 =================
+
+all_scores.sort(key=lambda x: x[0], reverse=True)
+
+print("\n\n========================================")
+print("       GLOBAL TOP 5 (ALL DEPTHS)")
+print("========================================")
+
+for rank, item in enumerate(all_scores[:5], 1):
+
+    mix_score, depth, idx, center, acf_score, corr_score = item
+
+    print(
+        f"\nGlobal Top {rank}\n"
+        f"Depth: {depth:.1f} m\n"
+        f"Index: {idx}\n"
+        f"Center: {center}\n"
+        f"ACF: {acf_score:.6f}\n"
+        f"Corr: {corr_score:.6f}\n"
+        f"Mix: {mix_score:.6f}"
+    )
