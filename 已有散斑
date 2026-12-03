@@ -1,0 +1,150 @@
+
+import numpy as np
+from tifffile import imread
+import os
+
+def norm_sanban(x):
+    corner_mean = (
+        x[0, 0] + x[0, -1] +
+        x[-1, 0] + x[-1, -1]
+    ) / 4.0
+
+    val = 2.0 * 1e-5 / corner_mean
+    psf = x * val
+    psf = np.clip(psf - 2e-5, 0, 200)
+
+    return psf
+
+
+def pearson_batch(a, b):
+    """
+    a: (N, H, W)
+    b: (H, W)
+    返回每个 a 与 b 的 Pearson 相关系数
+    """
+    a = a.reshape(a.shape[0], -1)
+    b = b.reshape(-1)
+
+    a = a - a.mean(axis=1, keepdims=True)
+    b = b - b.mean()
+
+    numerator = np.sum(a * b[None, :], axis=1)
+
+    denominator = (
+        np.sqrt(np.sum(a ** 2, axis=1)) *
+        np.sqrt(np.sum(b ** 2))
+    )
+
+    return np.divide(
+        numerator,
+        denominator,
+        out=np.zeros_like(numerator, dtype=np.float64),
+        where=denominator > 1e-12
+    )
+
+
+def ACF_score_batch(pred, gt_acf):
+    """
+    批量计算 ACF 相关系数
+    pred: (N, H, W)
+    gt_acf: (H, W)，已经计算好的 GT 自相关
+    """
+
+    pred_fft = np.fft.fft2(pred, axes=(-2, -1))
+
+    pred_acf = np.fft.ifft2(
+        np.abs(pred_fft) ** 2,
+        axes=(-2, -1)
+    ).real
+
+    pred_acf = np.fft.fftshift(
+        pred_acf, axes=(-2, -1)
+    )
+
+    return pearson_batch(pred_acf, gt_acf)
+
+
+# ================= GT =================
+
+y_gt = 0
+x_gt = 0
+
+gt = imread(
+    r"D:\biaoding_data\0915标定-100帧均值\3.5m_120ms.tiff"
+).astype(np.float32)
+
+sanban_gt = gt[
+    y_gt - 16 + 1:y_gt + 16,
+    x_gt - 16 + 1:x_gt + 16
+]
+
+psf_gt = norm_sanban(sanban_gt)
+
+# GT ACF 只计算一次
+gt_fft = np.fft.fft2(psf_gt)
+gt_acf = np.fft.ifft2(
+    np.abs(gt_fft) ** 2
+).real
+
+gt_acf = np.fft.fftshift(gt_acf)
+
+
+# ================= 遍历深度 =================
+
+c_depths = np.arange(2.7, 6.9 + 1e-3, 0.1)
+
+batch_size = 128
+
+for depth in c_depths:
+
+    file_path = rf"D:\1126黑底捣心散射90度\{depth:.1f}m.npz"
+
+    image = np.load(file_path)
+
+    c = image['centers']
+    s = image['sanbans']
+
+    n = len(c)
+
+    acf = np.zeros(n, dtype=np.float32)
+    corr = np.zeros(n, dtype=np.float32)
+
+    # 分批处理，避免一次性占用过多内存
+    for start in range(0, n, batch_size):
+
+        end = min(start + batch_size, n)
+
+        batch_s = np.asarray(
+            s[start:end], dtype=np.float32
+        )
+
+        # ACF
+        acf[start:end] = ACF_score_batch(
+            batch_s, gt_acf
+        )
+
+        # 原始散斑相关系数
+        corr[start:end] = pearson_batch(
+            batch_s, psf_gt
+        )
+
+    # 综合得分
+    mix = 0.5 * acf + 0.5 * corr
+
+    # 取综合得分最高的5个
+    top5 = np.argsort(mix)[-5:][::-1]
+
+    print(f"\n========== Depth: {depth:.1f} m ==========")
+
+    for rank, idx in enumerate(top5, 1):
+
+        print(
+            f"Top {rank} | "
+            f"Index: {idx} | "
+            f"Center: {c[idx]} | "
+            f"ACF: {acf[idx]:.6f} | "
+            f"Corr: {corr[idx]:.6f} | "
+            f"Mix: {mix[idx]:.6f}"
+        )
+
+    image.close()
