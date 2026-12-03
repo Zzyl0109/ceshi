@@ -1,0 +1,214 @@
+
+import numpy as np
+from tifffile import imread
+from skimage.metrics import structural_similarity
+
+
+def norm_sanban(x):
+    corner_mean = (
+        x[0, 0] + x[0, -1] +
+        x[-1, 0] + x[-1, -1]
+    ) / 4.0
+
+    val = 2.0 * 1e-5 / corner_mean
+    psf = x * val
+    psf = np.clip(psf - 2e-5, 0, 200)
+
+    return psf.astype(np.float32)
+
+
+def pearson_batch(a, b):
+    """
+    a: (N, H, W)
+    b: (H, W)
+    """
+    a = a.reshape(a.shape[0], -1)
+    b = b.reshape(-1)
+
+    a = a - a.mean(axis=1, keepdims=True)
+    b = b - b.mean()
+
+    numerator = np.sum(a * b[None, :], axis=1)
+
+    denominator = (
+        np.sqrt(np.sum(a ** 2, axis=1)) *
+        np.sqrt(np.sum(b ** 2))
+    )
+
+    return np.divide(
+        numerator,
+        denominator,
+        out=np.zeros(a.shape[0], dtype=np.float64),
+        where=denominator > 1e-12
+    )
+
+
+def center_cross_zero(img, width=3):
+    """
+    中心十字置零
+    img: (H, W)
+    width: 十字宽度
+    """
+    H, W = img.shape[-2:]
+
+    cy = H // 2
+    cx = W // 2
+
+    half = width // 2
+
+    img[cy-half:cy+half+1, :] = 0
+    img[:, cx-half:cx+half+1] = 0
+
+    return img
+
+
+def ACF_score_batch(pred, gt_acf, data_range):
+    """
+    批量计算 ACF 的 SSIM
+
+    pred: (N, H, W)，归一化后的散斑
+    gt_acf: (H, W)，已经计算并压制中心十字的 GT ACF
+    """
+
+    pred_fft = np.fft.fft2(
+        pred, axes=(-2, -1)
+    )
+
+    pred_acf = np.fft.ifft2(
+        np.abs(pred_fft) ** 2,
+        axes=(-2, -1)
+    ).real
+
+    pred_acf = np.fft.fftshift(
+        pred_acf, axes=(-2, -1)
+    )
+
+    # 每个预测 ACF 做中心十字置零
+    H, W = pred_acf.shape[-2:]
+
+    cy = H // 2
+    cx = W // 2
+
+    half = 3 // 2
+
+    pred_acf[:, cy-half:cy+half+1, :] = 0
+    pred_acf[:, :, cx-half:cx+half+1] = 0
+
+    # 逐个计算 SSIM
+    scores = np.zeros(len(pred_acf), dtype=np.float32)
+
+    for i in range(len(pred_acf)):
+
+        scores[i] = structural_similarity(
+            gt_acf,
+            pred_acf[i],
+            data_range=data_range,
+            win_size=7
+        )
+
+    return scores
+
+
+# ================= GT =================
+
+y_gt = 0
+x_gt = 0
+
+gt = imread(
+    r"D:\biaoding_data\0915标定-100帧均值\3.5m_120ms.tiff"
+).astype(np.float32)
+
+sanban_gt = gt[
+    y_gt - 16 + 1:y_gt + 16,
+    x_gt - 16 + 1:x_gt + 16
+]
+
+psf_gt = norm_sanban(sanban_gt)
+
+# GT ACF
+gt_fft = np.fft.fft2(psf_gt)
+
+gt_acf = np.fft.ifft2(
+    np.abs(gt_fft) ** 2
+).real
+
+gt_acf = np.fft.fftshift(gt_acf)
+
+# GT 中心十字置零
+gt_acf = center_cross_zero(
+    gt_acf.copy(), width=3
+)
+
+# 固定 SSIM 动态范围，所有深度使用同一标准
+acf_data_range = float(
+    gt_acf.max() - gt_acf.min()
+)
+
+print("ACF SSIM data_range:", acf_data_range)
+
+
+# ================= 遍历深度 =================
+
+c_depths = np.arange(2.7, 6.9 + 1e-3, 0.1)
+
+batch_size = 128
+
+for depth in c_depths:
+
+    file_path = rf"D:\1126黑底捣心散射90度\{depth:.1f}m.npz"
+
+    image = np.load(file_path)
+
+    c = image['centers']
+    s = image['sanbans']
+
+    n = len(c)
+
+    acf = np.zeros(n, dtype=np.float32)
+    corr = np.zeros(n, dtype=np.float32)
+
+    # 分批处理
+    for start in range(0, n, batch_size):
+
+        end = min(start + batch_size, n)
+
+        batch_s = np.asarray(
+            s[start:end], dtype=np.float32
+        ).copy()
+
+        # 每个散斑独立归一化
+        for k in range(len(batch_s)):
+            batch_s[k] = norm_sanban(batch_s[k])
+
+        # ACF 的 SSIM
+        acf[start:end] = ACF_score_batch(
+            batch_s,
+            gt_acf,
+            acf_data_range
+        )
+
+        # 原始散斑 Pearson 相关系数
+        corr[start:end] = pearson_batch(
+            batch_s, psf_gt
+        )
+
+    # 综合得分
+    mix = 0.5 * acf + 0.5 * corr
+
+    # 每个深度综合得分 Top 5
+    top5 = np.argsort(mix)[-5:][::-1]
+
+    print(f"\n========== Depth: {depth:.1f} m ==========")
+
+    for rank, idx in enumerate(top5, 1):
+
+        print(
+            f"Top {rank} | "
+            f"Index: {idx} | "
+            f"Center: {c[idx]} | "
+            f"ACF-SSIM: {acf[idx]:.6f} | "
+            f"Corr: {corr[idx]:.6f} | "
+            f"Mix: {mix[idx]:.6f}"
+        )
+
+    image.close()
