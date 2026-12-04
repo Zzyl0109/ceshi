@@ -1,0 +1,187 @@
+
+@torch.no_grad()
+def interpolate_psf_xy_gpu(
+    target_xy,
+    centers,
+    psfs,
+    num_points=36,
+    sigma=None,
+    ridge=1e-6,
+    interior_margin=0.05
+):
+    device = target_xy.device
+    dtype = target_xy.dtype
+
+    B = target_xy.shape[0]
+    K = psfs.shape[-1]
+
+    # 1. 最近邻搜索
+    dist = torch.cdist(target_xy, centers)
+
+    dist_selected, indices = torch.topk(
+        dist,
+        k=num_points,
+        dim=1,
+        largest=False,
+        sorted=True
+    )
+
+    centers_selected = centers[indices]
+    psfs_selected = psfs[indices]
+
+    dx_raw = centers_selected[..., 0] - target_xy[:, None, 0]
+    dy_raw = centers_selected[..., 1] - target_xy[:, None, 1]
+
+    # 2. 判断目标点是否处于散斑中心的内部
+    angles = torch.atan2(dy_raw, dx_raw)
+    angles, _ = torch.sort(angles, dim=1)
+
+    angle_gaps = angles[:, 1:] - angles[:, :-1]
+
+    last_gap = angles[:, 0] + 2 * torch.pi - angles[:, -1]
+
+    angle_gaps = torch.cat(
+        [angle_gaps, last_gap[:, None]],
+        dim=1
+    )
+
+    max_gap = angle_gaps.max(dim=1).values
+
+    is_inside = max_gap < (torch.pi - interior_margin)
+
+    # 3. 高斯距离权重
+    if sigma is None:
+        sigma_value = dist_selected[:, -1:].clamp_min(1e-6)
+    else:
+        sigma_value = torch.as_tensor(
+            sigma, device=device, dtype=dtype
+        )
+
+        if sigma_value.ndim == 0:
+            sigma_value = sigma_value.expand(B, 1)
+        elif sigma_value.ndim == 1:
+            sigma_value = sigma_value[:, None]
+
+    weights = torch.exp(
+        -0.5 * (dist_selected / sigma_value) ** 2
+    )
+
+    weights = weights.clamp_min(1e-8)
+
+    weights_norm = weights / weights.sum(
+        dim=1, keepdim=True
+    )
+
+    values = psfs_selected.reshape(B, num_points, -1)
+
+    # 4. 外部区域：高斯加权平均
+    result_outside = (
+        values * weights_norm.unsqueeze(-1)
+    ).sum(dim=1)
+
+    result = result_outside.clone()
+
+    # 5. 内部区域：三阶二维加权最小二乘
+    inside_idx = torch.where(is_inside)[0]
+
+    if inside_idx.numel() > 0:
+
+        dx = dx_raw[inside_idx]
+        dy = dy_raw[inside_idx]
+
+        local_dist = dist_selected[inside_idx]
+        local_weights = weights[inside_idx]
+        local_values = values[inside_idx]
+
+        result_inside = torch.zeros(
+            (len(inside_idx), local_values.shape[-1]),
+            device=device,
+            dtype=dtype
+        )
+
+        # 6. 重合点直接使用最近邻散斑
+        min_dist = local_dist[:, 0]
+        is_overlap = min_dist < 1e-4
+
+        if is_overlap.any():
+            result_inside[is_overlap] = local_values[
+                is_overlap, 0
+            ]
+
+        # 7. 非重合点进行三阶多项式拟合
+        if (~is_overlap).any():
+
+            valid_dx = dx[~is_overlap]
+            valid_dy = dy[~is_overlap]
+
+            valid_dist = local_dist[~is_overlap]
+            valid_weights = local_weights[~is_overlap]
+            valid_values = local_values[~is_overlap]
+
+            # 坐标归一化
+            scale = valid_dist[:, -1:].clamp_min(1e-6)
+
+            x = valid_dx / scale
+            y = valid_dy / scale
+
+            # 三阶二维多项式设计矩阵
+            A = torch.stack([
+                torch.ones_like(x),
+                x,
+                y,
+                x * x,
+                x * y,
+                y * y,
+                x * x * x,
+                x * x * y,
+                x * y * y,
+                y * y * y
+            ], dim=-1)
+
+            # 加权最小二乘：sqrt(W) * A
+            sqrt_w = valid_weights.clamp_min(0).sqrt().unsqueeze(-1)
+
+            A_w = A * sqrt_w
+            V_w = valid_values * sqrt_w
+
+            # ridge 正则化：增广矩阵
+            if ridge > 0:
+
+                eye = torch.eye(
+                    10,
+                    device=device,
+                    dtype=dtype
+                ).unsqueeze(0).expand(
+                    A.shape[0], -1, -1
+                )
+
+                A_w = torch.cat(
+                    [A_w, ridge ** 0.5 * eye],
+                    dim=1
+                )
+
+                zeros = torch.zeros(
+                    V_w.shape[0],
+                    10,
+                    V_w.shape[-1],
+                    device=device,
+                    dtype=dtype
+                )
+
+                V_w = torch.cat(
+                    [V_w, zeros],
+                    dim=1
+                )
+
+            # PyTorch GPU 批量最小二乘
+            coeff = torch.linalg.lstsq(
+                A_w,
+                V_w
+            ).solution
+
+            # 取目标位置 (0,0) 对应的常数项
+            result_inside[~is_overlap] = coeff[:, 0, :]
+
+        result[inside_idx] = result_inside
+
+    return result.reshape(B, K)
