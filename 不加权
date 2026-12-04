@@ -1,0 +1,58 @@
+# 7. 非重合点：不使用距离权重的三阶多项式拟合
+if (~is_overlap).any():
+
+    valid_dx = dx[~is_overlap]
+    valid_dy = dy[~is_overlap]
+    valid_dist = local_dist[~is_overlap]
+    valid_values = local_values[~is_overlap]
+
+    # 坐标归一化
+    scale = valid_dist[:, -1:].clamp_min(1e-6)
+
+    x = valid_dx / scale
+    y = valid_dy / scale
+
+    # 三阶二维多项式设计矩阵
+    A = torch.stack([
+        torch.ones_like(x),
+        x, y,
+        x * x, x * y, y * y,
+        x * x * x, x * x * y,
+        x * y * y, y * y * y
+    ], dim=-1)
+
+    # 普通最小二乘，不再乘距离权重
+    A_w = A
+    V_w = valid_values
+
+    # ridge 正则化
+    if ridge > 0:
+
+        eye = torch.eye(
+            10,
+            device=device,
+            dtype=dtype
+        ).unsqueeze(0).expand(A.shape[0], -1, -1)
+
+        A_w = torch.cat(
+            [A_w, ridge ** 0.5 * eye],
+            dim=1
+        )
+
+        zeros = torch.zeros(
+            V_w.shape[0],
+            10,
+            V_w.shape[-1],
+            device=device,
+            dtype=dtype
+        )
+
+        V_w = torch.cat(
+            [V_w, zeros],
+            dim=1
+        )
+
+    # 普通最小二乘拟合
+    coeff = torch.linalg.lstsq(A_w, V_w).solution
+
+    result_inside[~is_overlap] = coeff[:, 0, :]
