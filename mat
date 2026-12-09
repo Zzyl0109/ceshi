@@ -1,0 +1,97 @@
+import numpy as np
+import h5py
+import os
+
+# =========================
+# 路径
+# =========================
+file_path = r"D:\1126黑度图\0915mat\all_patches.mat"
+save_dir = r"D:\1126黑度图\散斑NPZ"
+
+os.makedirs(save_dir, exist_ok=True)
+
+# 深度范围
+depths = np.round(np.arange(1.5, 9.0 + 0.05, 0.1), 1)
+
+
+# =========================
+# 读取 MATLAB 引用数据
+# =========================
+with h5py.File(file_path, 'r') as f:
+
+    all_patches = f['all_patches']
+
+    x_refs = all_patches['x'][()].flatten()
+    y_refs = all_patches['y'][()].flatten()
+    z_refs = all_patches['z'][()].flatten()
+    psf_refs = all_patches['psf'][()].flatten()
+
+    print("散斑总数:", len(x_refs))
+
+    # 按深度保存数据
+    centers_dict = {d: [] for d in depths}
+    sanbans_dict = {d: [] for d in depths}
+
+    for i in range(len(x_refs)):
+
+        # 读取 MATLAB 中的引用
+        x = np.array(f[x_refs[i]]).squeeze().item()
+        y = np.array(f[y_refs[i]]).squeeze().item()
+        z = np.array(f[z_refs[i]]).squeeze().item()
+
+        psf = np.array(f[psf_refs[i]]).squeeze()
+
+        # MATLAB 坐标从 1 开始，转换为 Python 坐标
+        x = x - 1
+        y = y - 1
+
+        # 找到对应的深度
+        z = round(float(z), 1)
+
+        if z not in centers_dict:
+            continue
+
+        # 保存中心坐标，顺序为 x, y
+        centers_dict[z].append([x, y])
+
+        # 保存对应散斑
+        sanbans_dict[z].append(psf)
+
+
+# =========================
+# 保存每个深度的 NPZ
+# =========================
+for depth in depths:
+
+    centers = np.asarray(
+        centers_dict[depth],
+        dtype=np.float32
+    )
+
+    if len(sanbans_dict[depth]) == 0:
+        print(f"{depth:.1f}m 没有散斑，跳过")
+        continue
+
+    sanbans = np.stack(
+        sanbans_dict[depth],
+        axis=0
+    )
+
+    save_path = os.path.join(
+        save_dir,
+        f"{depth:.1f}m.npz"
+    )
+
+    np.savez_compressed(
+        save_path,
+        centers=centers,
+        sanbans=sanbans
+    )
+
+    print(
+        f"{depth:.1f}m | "
+        f"centers: {centers.shape} | "
+        f"sanbans: {sanbans.shape}"
+    )
+
+print("全部转换完成！")
