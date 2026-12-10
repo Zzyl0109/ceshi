@@ -1,0 +1,165 @@
+function regions = detectLatticeRegions(img, opts)
+% detectLatticeRegions 识别二维图中近似周期点阵所在的大块区域
+%
+% 用法:
+%   regions = detectLatticeRegions(img, opts)
+%
+% 输入:
+%   img  : 二维灰度图（double/uint8 均可）
+%   opts : 参数结构体（可省略），字段:
+%       .projDir      'col' 按列求和检测横向振荡（默认）| 'row'
+%       .winSec       振荡检测窗口半宽(像素)，默认自动估计
+%       .highTh       进入阈值(方向反转率)，默认 0.30
+%       .lowTh        退出阈值，默认 0.15
+%       .minLen       最小段长(像素)，默认 max(10,0.02*L)
+%       .smoothWin    投影平滑窗，默认 3
+%       .rowProjTh    另一维活跃范围阈值，默认 0.20
+%       .use2DRefine  是否用二维局部反转率精修另一维边界，默认 true
+%
+% 输出:
+%   regions : 结构体数组，字段:
+%       .rowRange  [r1 r2] 行范围
+%       .colRange  [c1 c2] 列范围
+%       .bbox      [c1 r1 w h] 供 rectangle 使用
+%       .period    估计的点阵周期(像素)，失败为 NaN
+
+    if nargin < 2, opts = struct(); end
+    img = double(img);
+    if size(img,3) == 3, img = rgb2gray(img); end
+    [H, W] = size(img);
+
+    projDir   = getOpt(opts,'projDir','col');
+    smoothWin = getOpt(opts,'smoothWin',3);
+    highTh    = getOpt(opts,'highTh',0.30);
+    lowTh     = getOpt(opts,'lowTh',0.15);
+    rowProjTh = getOpt(opts,'rowProjTh',0.20);
+    use2DRefine = getOpt(opts,'use2DRefine',true);
+
+    % ---------- 1) 主方向投影 ----------
+    if strcmpi(projDir,'col')
+        p = sum(img,1);  L = W;  otherDim = H;
+    else
+        p = sum(img,2)'; L = H;  otherDim = W;
+    end
+
+    % 去慢趋势 + 平滑
+    trendWin = max(3, round(L*0.02));
+    p = p - movmean(p, trendWin);
+    p = movmean(p, smoothWin);
+
+    % ---------- 2) 估计周期与窗口 ----------
+    period = estimatePeriod(p);
+    if isnan(period)
+        w = getOpt(opts,'winSec', max(3, round(L*0.02)));
+    else
+        w = getOpt(opts,'winSec', max(3, round(1.5*period)));
+    end
+    minLen = getOpt(opts,'minLen', max(10, round(0.02*L)));
+
+    % ---------- 3) 一维振荡检测 ----------
+    score = localReversalRate(p, w);
+    score = movmedian(score, max(3, round(w/2)));
+    mask  = hystereticMask(score, highTh, lowTh, minLen);
+
+    d  = diff([0 mask 0]);
+    s1 = find(d==1);
+    e1 = find(d==-1) - 1;
+
+    regions = struct('rowRange',{},'colRange',{},'bbox',{},'period',{});
+    if isempty(s1), return; end
+
+    % ---------- 4) 逐段定另一维范围 ----------
+    for k = 1:numel(s1)
+        if strcmpi(projDir,'col')
+            cRange = [s1(k), e1(k)];
+            sub    = img(:, cRange(1):cRange(2));
+            if use2DRefine
+                rRange = refineRange2D(sub, 'row', w, rowProjTh);
+            else
+                p2 = sum(sub,2)';
+                rRange = findActiveRange1D(p2, otherDim, w, rowProjTh);
+            end
+        else
+            rRange = [s1(k), e1(k)];
+            sub    = img(rRange(1):rRange(2), :);
+            if use2DRefine
+                cRange = refineRange2D(sub, 'col', w, rowProjTh);
+            else
+                p2 = sum(sub,1);
+                cRange = findActiveRange1D(p2, otherDim, w, rowProjTh);
+            end
+        end
+
+        regions(k).colRange = cRange;
+        regions(k).rowRange = rRange;
+        regions(k).bbox     = [cRange(1), rRange(1), ...
+                               diff(cRange)+1, diff(rRange)+1];
+        regions(k).period   = period;
+    end
+end
+
+% ================= 子函数 =================
+function period = estimatePeriod(p)
+    p = p(:) - mean(p);
+    [ac, lags] = xcorr(p, 'coeff');
+    ac = ac(lags > 0);
+    if numel(ac) < 10, period = NaN; return; end
+    [pks, loc] = findpeaks(ac, 'MinPeakHeight', 0.2);
+    if isempty(pks), period = NaN; else, period = loc(1); end
+end
+
+function score = localReversalRate(x, w)
+    N = numel(x); score = zeros(1,N);
+    for i = 1:N
+        lo = max(1,i-w); hi = min(N,i+w);
+        d = diff(x(lo:hi));
+        if numel(d) < 2, continue; end
+        s = sign(d); s(s==0) = 1;
+        score(i) = sum(diff(s) ~= 0) / numel(d);
+    end
+end
+
+function mask = hystereticMask(score, highTh, lowTh, minLen)
+    N = numel(score); mask = false(1,N);
+    inSeg = false; st = 1;
+    for i = 1:N
+        if ~inSeg
+            if score(i) >= highTh, inSeg = true; st = i; end
+        else
+            if score(i) <= lowTh
+                inSeg = false;
+                if i - st >= minLen, mask(st:i-1) = true; end
+            end
+        end
+    end
+    if inSeg && N - st >= minLen, mask(st:N) = true; end
+end
+
+function rng = findActiveRange1D(p, L, w, th)
+    p = p - movmean(p, max(3, round(L*0.02)));
+    sc = localReversalRate(p, w);
+    sc = movmedian(sc, max(3, round(w/2)));
+    idx = find(sc > th);
+    if isempty(idx)
+        rng = [1 L];
+    else
+        lo = quantile(idx, 0.02);
+        hi = quantile(idx, 0.98);
+        rng = [max(1,round(lo)), min(L,round(hi))];
+    end
+end
+
+function rng = refineRange2D(sub, dir, w, th)
+% 二维局部反转率：逐行(或逐列)算反转率，再沿另一方向平均
+    if strcmpi(dir,'row')
+        n = size(sub,1);
+        rowScore = zeros(n,1);
+        for r = 1:n
+            rowScore(r) = mean(localReversalRate(sub(r,:), max(2,round(w/3))));
+        end
+        rowScore = movmean(rowScore, max(3, round(w/2)));
+    else
+        n = size(sub,2);
+        rowScore = zeros(n,1);
+        for c = 1:n
+   
