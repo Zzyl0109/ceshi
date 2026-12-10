@@ -1,0 +1,243 @@
+
+import torch
+import math
+
+
+@torch.no_grad()
+def interp_xy_batch(
+    target_xy,
+    centers,
+    psfs,
+    num_points,
+    exclude=None,
+    ridge=RIDGE,
+    interior_margin=MARGIN,
+    dtype=torch.float32
+):
+    dev = target_xy.device
+
+    t = target_xy.to(dtype)
+    c = centers.to(dtype)
+    p = psfs.to(dtype)
+
+    B = t.shape[0]
+    N = c.shape[0]
+    K = p.shape[-1]
+
+    # =====================================================
+    # 1. 视场中心极坐标转换
+    # 注意：XY输入顺序为 [x, y]
+    # =====================================================
+    field_center = torch.tensor(
+        [2747.5, 1835.5],
+        device=dev,
+        dtype=dtype
+    )
+
+    # 目标点相对于视场中心的极坐标
+    target_rel = t - field_center
+
+    r_t = torch.linalg.vector_norm(
+        target_rel, dim=-1
+    )
+
+    theta_t = torch.atan2(
+        target_rel[:, 1],
+        target_rel[:, 0]
+    )
+
+    # 所有散斑中心相对于视场中心的极坐标
+    centers_rel = c - field_center
+
+    r_c = torch.linalg.vector_norm(
+        centers_rel, dim=-1
+    )
+
+    theta_c = torch.atan2(
+        centers_rel[:, 1],
+        centers_rel[:, 0]
+    )
+
+    # =====================================================
+    # 2. 最近邻搜索
+    # 仍然使用原始XY欧氏距离选择最近邻
+    # =====================================================
+    dist = torch.cdist(t, c)
+
+    if exclude is not None:
+        dist[
+            torch.arange(B, device=dev),
+            exclude.to(dev).long()
+        ] = float('inf')
+
+    k = min(int(num_points), N)
+
+    if exclude is not None:
+        k = min(k, N - 1)
+
+    if k < 1:
+        raise ValueError("可用邻点数为0")
+
+    dist_selected, indices = torch.topk(
+        dist,
+        k=k,
+        dim=1,
+        largest=False,
+        sorted=True
+    )
+
+    centers_selected = c[indices]
+    psfs_selected = p[indices]
+
+    # =====================================================
+    # 3. 计算极坐标差
+    # =====================================================
+    r_selected = r_c[indices]
+    theta_selected = theta_c[indices]
+
+    # 径向差
+    dr = r_selected - r_t[:, None]
+
+    # 角度差，处理 -pi / pi 周期边界
+    dtheta = theta_selected - theta_t[:, None]
+
+    dtheta = torch.atan2(
+        torch.sin(dtheta),
+        torch.cos(dtheta)
+    )
+
+    # 切向弧长差
+    ds = r_t[:, None] * dtheta
+
+    # =====================================================
+    # 4. 内插 / 外插判定
+    # 保留原来的凸包角度覆盖判据
+    # =====================================================
+    dx_raw = centers_selected[..., 0] - t[:, None, 0]
+    dy_raw = centers_selected[..., 1] - t[:, None, 1]
+
+    angles = torch.atan2(dy_raw, dx_raw)
+    angles, _ = torch.sort(angles, dim=1)
+
+    angle_gaps = angles[:, 1:] - angles[:, :-1]
+
+    last_gap = (
+        angles[:, 0] + 2 * math.pi - angles[:, -1]
+    )
+
+    angle_gaps = torch.cat(
+        [angle_gaps, last_gap[:, None]],
+        dim=1
+    )
+
+    max_gap = angle_gaps.max(dim=1).values
+
+    inside = max_gap < (
+        math.pi - interior_margin
+    )
+
+    # =====================================================
+    # 5. 极坐标距离权重
+    # 径向和角向分别归一化
+    # =====================================================
+    sigma_r = dr.abs().amax(dim=1, keepdim=True)
+    sigma_s = ds.abs().amax(dim=1, keepdim=True)
+
+    sigma_r = sigma_r.clamp_min(1e-6)
+    sigma_s = sigma_s.clamp_min(1e-6)
+
+    weights = torch.exp(
+        -0.5 * (
+            (dr / sigma_r) ** 2 +
+            (ds / sigma_s) ** 2
+        )
+    ).clamp_min(1e-8)
+
+    weights_norm = weights / weights.sum(
+        dim=1, keepdim=True
+    )
+
+    # =====================================================
+    # 6. 外插：极坐标权重平均
+    # =====================================================
+    values = psfs_selected.reshape(B, k, -1)
+
+    outside = (
+        values * weights_norm.unsqueeze(-1)
+    ).sum(dim=1)
+
+    flat = outside.clone()
+
+    # =====================================================
+    # 7. 内插：极坐标二次多项式拟合
+    # =====================================================
+    if bool(inside.any()):
+
+        ii = torch.nonzero(
+            inside, as_tuple=False
+        ).squeeze(1)
+
+        # 处理目标点与散斑中心完全重合
+        overlap = dist_selected[ii, 0] < 1e-4
+
+        if bool(overlap.any()):
+            flat[ii[overlap]] = values[
+                ii[overlap], 0
+            ]
+
+        rest = ii[~overlap]
+
+        if rest.numel() > 0:
+
+            # 极坐标局部尺度
+            scale_r = dr[rest].abs().amax(
+                dim=1, keepdim=True
+            ).clamp_min(1e-6)
+
+            scale_s = ds[rest].abs().amax(
+                dim=1, keepdim=True
+            ).clamp_min(1e-6)
+
+            # 分别归一化径向和切向坐标
+            x = dr[rest] / scale_r
+            y = ds[rest] / scale_s
+
+            # 二次多项式
+            A = torch.stack([
+                torch.ones_like(x),
+                x,
+                y,
+                x * x,
+                x * y,
+                y * y
+            ], dim=-1)
+
+            w = weights[rest].unsqueeze(-1)
+
+            ATA = (
+                A.transpose(1, 2) @ (A * w)
+            )
+
+            ATV = (
+                A.transpose(1, 2) @ (
+                    values[rest] * w
+                )
+            )
+
+            ATA = ATA + ridge * torch.eye(
+                6, device=dev, dtype=dtype
+            ).unsqueeze(0)
+
+            coeff = torch.linalg.solve(
+                ATA, ATV
+            )
+
+            # 目标点是局部坐标原点 (0, 0)
+            flat[rest] = coeff[:, 0, :]
+
+    return (
+        flat.reshape(B, K, K),
+        inside,
+        outside.reshape(B, K, K),
+        indices[:, 0]
+    )
