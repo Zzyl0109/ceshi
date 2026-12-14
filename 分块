@@ -1,0 +1,393 @@
+
+import os
+import random
+import numpy as np
+import torch
+
+from torch.utils.data import Dataset, DataLoader
+
+
+# ============================================================
+# 1. Patch 坐标生成
+# ============================================================
+
+def get_patch_starts(
+    length,
+    patch_size=518,
+    stride=345,
+    offset=0
+):
+    """
+    生成完整覆盖图像的 patch 起点。
+    offset 每个 epoch 随机变化。
+    """
+
+    last_start = length - patch_size
+
+    starts = list(
+        range(offset, last_start + 1, stride)
+    )
+
+    # 补充图像起始边缘
+    starts.append(0)
+
+    # 补充图像末尾边缘
+    starts.append(last_start)
+
+    return sorted(set(starts))
+
+
+def make_global_position(y, x, H, W, patch_size):
+    """
+    生成 patch 对应的全局 XY 坐标。
+    输出：2 x P x P
+    """
+
+    yy = torch.arange(
+        y, y + patch_size, dtype=torch.float32
+    )
+
+    xx = torch.arange(
+        x, x + patch_size, dtype=torch.float32
+    )
+
+    yy, xx = torch.meshgrid(
+        yy, xx, indexing="ij"
+    )
+
+    pos_x = xx / (W - 1)
+    pos_y = yy / (H - 1)
+
+    return torch.stack([pos_x, pos_y], dim=0)
+
+
+# ============================================================
+# 2. Dataset
+# ============================================================
+
+class AdjacentPatchDataset(Dataset):
+
+    def __init__(
+        self,
+        blur_paths,
+        depth_paths,
+        H=3672,
+        W=5496,
+        patch_size=518,
+        stride=345,
+        seed=1234
+    ):
+
+        assert len(blur_paths) == len(depth_paths)
+
+        self.blur_paths = blur_paths
+        self.depth_paths = depth_paths
+
+        self.H = H
+        self.W = W
+        self.P = patch_size
+        self.stride = stride
+        self.seed = seed
+
+        # NPY mmap 缓存
+        self.cache = {}
+
+        self.pairs = []
+
+        # 初始化第一个 epoch
+        self.set_epoch(0)
+
+    def __len__(self):
+        return len(self.pairs)
+
+    def set_epoch(self, epoch):
+        """
+        每个 epoch 重新随机生成切块网格。
+        每张图都会覆盖完整区域。
+        """
+
+        rng = random.Random(self.seed + epoch)
+
+        self.pairs = []
+
+        max_offset = self.stride - 1
+
+        for img_idx in range(len(self.blur_paths)):
+
+            offset_y = rng.randint(0, max_offset)
+            offset_x = rng.randint(0, max_offset)
+
+            ys = get_patch_starts(
+                self.H,
+                self.P,
+                self.stride,
+                offset_y
+            )
+
+            xs = get_patch_starts(
+                self.W,
+                self.P,
+                self.stride,
+                offset_x
+            )
+
+            # ------------------------------------
+            # 水平相邻 patch
+            # ------------------------------------
+
+            for y in ys:
+
+                for j in range(len(xs) - 1):
+
+                    x1 = xs[j]
+                    x2 = xs[j + 1]
+
+                    self.pairs.append(
+                        (img_idx, y, x1, y, x2)
+                    )
+
+            # ------------------------------------
+            # 垂直相邻 patch
+            # ------------------------------------
+
+            for i in range(len(ys) - 1):
+
+                y1 = ys[i]
+                y2 = ys[i + 1]
+
+                for x in xs:
+
+                    self.pairs.append(
+                        (img_idx, y1, x, y2, x)
+                    )
+
+        rng.shuffle(self.pairs)
+
+        print(
+            f"Epoch {epoch}: "
+            f"{len(self.blur_paths)} images, "
+            f"{len(self.pairs)} adjacent pairs"
+        )
+
+    def load_npy(self, path):
+
+        if path not in self.cache:
+
+            self.cache[path] = np.load(
+                path,
+                mmap_mode="r"
+            )
+
+        return self.cache[path]
+
+    def __getitem__(self, index):
+
+        img_idx, y1, x1, y2, x2 = self.pairs[index]
+
+        blur = self.load_npy(
+            self.blur_paths[img_idx]
+        )
+
+        depth = self.load_npy(
+            self.depth_paths[img_idx]
+        )
+
+        P = self.P
+
+        # ------------------------------------
+        # 读取两个相邻 patch
+        # ------------------------------------
+
+        b1 = np.array(
+            blur[y1:y1+P, x1:x1+P],
+            dtype=np.float32
+        )
+
+        b2 = np.array(
+            blur[y2:y2+P, x2:x2+P],
+            dtype=np.float32
+        )
+
+        d1 = np.array(
+            depth[y1:y1+P, x1:x1+P],
+            dtype=np.float32
+        )
+
+        d2 = np.array(
+            depth[y2:y2+P, x2:x2+P],
+            dtype=np.float32
+        )
+
+        # ------------------------------------
+        # GT 有效像素掩码
+        # 默认：有限且大于 0 的深度有效
+        # ------------------------------------
+
+        m1 = np.isfinite(d1) & (d1 > 0)
+        m2 = np.isfinite(d2) & (d2 > 0)
+
+        d1 = np.nan_to_num(d1, nan=0.0)
+        d2 = np.nan_to_num(d2, nan=0.0)
+
+        # ------------------------------------
+        # 全局 XY 坐标
+        # ------------------------------------
+
+        pos1 = make_global_position(
+            y1, x1, self.H, self.W, P
+        )
+
+        pos2 = make_global_position(
+            y2, x2, sel
+
+
+
+import glob
+import torch
+
+# 模糊图和深度图路径
+blur_paths = sorted(
+    glob.glob("./dataset/blur/*.npy")
+)
+
+depth_paths = sorted(
+    glob.glob("./dataset/depth/*.npy")
+)
+
+assert len(blur_paths) == len(depth_paths)
+
+dataset = AdjacentPatchDataset(
+    blur_paths=blur_paths,
+    depth_paths=depth_paths,
+    H=3672,
+    W=5496,
+    patch_size=518,
+    stride=345
+)
+
+model = YourModel().cuda()
+
+train_model(
+    model=model,
+    dataset=dataset,
+    num_epochs=100,
+    batch_size=4,
+    lr=1e-4,
+    lambda_overlap=0.1,
+    num_workers=0,
+    save_dir="./checkpoints"
+)
+
+
+
+
+@torch.inference_mode()
+def inference_full_image(
+    model,
+    blur,
+    patch_size=518,
+    stride=345,
+    batch_size=4
+):
+    """
+    blur: 1 x H x W
+    return: 1 x H x W
+    """
+
+    model.eval()
+
+    device = next(model.parameters()).device
+
+    if blur.ndim == 2:
+        blur = blur.unsqueeze(0)
+
+    _, H, W = blur.shape
+
+    blur = blur.to(device)
+
+    ys = get_patch_starts(
+        H, patch_size, stride, offset=0
+    )
+
+    xs = get_patch_starts(
+        W, patch_size, stride, offset=0
+    )
+
+    coords = [
+        (y, x)
+        for y in ys
+        for x in xs
+    ]
+
+    pred_sum = torch.zeros(
+        (1, H, W),
+        device=device,
+        dtype=torch.float32
+    )
+
+    count_map = torch.zeros_like(pred_sum)
+
+    for start in range(0, len(coords), batch_size):
+
+        batch_coords = coords[start:start+batch_size]
+
+        blur_list = []
+        pos_list = []
+
+        for y, x in batch_coords:
+
+            blur_patch = blur[
+                :, y:y+patch_size, x:x+patch_size
+            ]
+
+            pos_patch = make_global_position(
+                y, x, H, W, patch_size
+            ).to(device)
+
+            blur_list.append(blur_patch)
+            pos_list.append(pos_patch)
+
+        blur_batch = torch.stack(blur_list, dim=0)
+        pos_batch = torch.stack(pos_list, dim=0)
+
+        pred = model(
+            blur_batch,
+            pos_batch
+        )
+
+        if isinstance(pred, (tuple, list)):
+            pred = pred[0]
+
+        pred = pred.float()
+
+        for j, (y, x) in enumerate(batch_coords):
+
+            pred_sum[
+                :, y:y+patch_size, x:x+patch_size
+            ] += pred[j]
+
+            count_map[
+                :, y:y+patch_size, x:x+patch_size
+            ] += 1.0
+
+    pred_full = pred_sum / count_map.clamp_min(1.0)
+
+    return pred_full
+
+
+blur = torch.from_numpy(
+    np.load("./test_blur.npy")
+).float()
+
+pred_full = inference_full_image(
+    model,
+    blur,
+    patch_size=518,
+    stride=345,
+    batch_size=4
+)
+
+np.save(
+    "./pred_depth.npy",
+    pred_full.cpu().numpy()
+)
