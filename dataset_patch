@@ -1,0 +1,237 @@
+
+import os
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+from collections import OrderedDict
+
+
+class PatchDataset(Dataset):
+
+    def __init__(
+        self,
+        y_dir,
+        depth_dir,
+        position_path,
+        image_height=3672,
+        image_width=5496,
+        patch_size=518,
+        samples_per_image=4,
+        cache_size=2
+    ):
+
+        self.y_dir = y_dir
+        self.depth_dir = depth_dir
+
+        self.patch_size = patch_size
+        self.image_height = image_height
+        self.image_width = image_width
+
+        self.samples_per_image = samples_per_image
+        self.cache_size = cache_size
+
+        # 读取公共裁剪位置
+        self.positions = np.load(position_path)
+
+        # 获取文件名，并确保输入和GT严格匹配
+        self.image_files = sorted(
+            [
+                f for f in os.listdir(y_dir)
+                if f.endswith(".npy")
+            ],
+            key=lambda x: int(os.path.splitext(x)[0])
+        )
+
+        depth_files = sorted(
+            [
+                f for f in os.listdir(depth_dir)
+                if f.endswith(".npy")
+            ],
+            key=lambda x: int(os.path.splitext(x)[0])
+        )
+
+        assert self.image_files == depth_files, \
+            "输入图像和深度图文件名不匹配！"
+
+        # 获取网格行列数
+        self.y_starts = np.unique(self.positions[:, 0])
+        self.x_starts = np.unique(self.positions[:, 1])
+
+        self.ny = len(self.y_starts)
+        self.nx = len(self.x_starts)
+
+        assert len(self.positions) == self.ny * self.nx
+
+        # 检查 positions 是否按行优先排列
+        expected = np.array(
+            [[y, x] for y in self.y_starts for x in self.x_starts]
+        )
+
+        assert np.array_equal(self.positions, expected), \
+            "positions.npy 不是标准的行优先网格排列！"
+
+        assert self.ny >= 2 and self.nx >= 2
+
+        # 每个worker独立维护自己的文件缓存
+        self.cache = OrderedDict()
+
+        print("图像数量:", len(self.image_files))
+        print("网格大小:", self.ny, "×", self.nx)
+        print("每张图patch数量:", len(self.positions))
+
+    def __len__(self):
+
+        return len(self.image_files) * self.samples_per_image
+
+    def load_image(self, image_idx):
+
+        # 已经打开过就直接使用
+        if image_idx in self.cache:
+
+            self.cache.move_to_end(image_idx)
+
+            return self.cache[image_idx]
+
+        filename = self.image_files[image_idx]
+
+        y_path = os.path.join(self.y_dir, filename)
+        depth_path = os.path.join(self.depth_dir, filename)
+
+        # mmap方式读取，不立即加载整个数组
+        y_data = np.load(y_path, mmap_mode="r")
+        depth_data = np.load(depth_path, mmap_mode="r")
+
+        self.cache[image_idx] = (y_data, depth_data)
+
+        # 限制缓存数量
+        if len(self.cache) > self.cache_size:
+
+            self.cache.popitem(last=False)
+
+        return y_data, depth_data
+
+    def __getitem__(self, index):
+
+        # 确定当前是哪张原始图像
+        image_idx = index // self.samples_per_image
+
+        # 加载对应图像
+        y_data, depth_data = self.load_image(image_idx)
+
+        # =================================
+        # 随机选择一个2×2相邻patch组合
+        # =================================
+
+        row = np.random.randint(0, self.ny - 1)
+        col = np.random.randint(0, self.nx - 1)
+
+        idx0 = row * self.nx + col
+        idx1 = idx0 + 1
+
+        idx2 = idx0 + self.nx
+        idx3 = idx2 + 1
+
+        patch_ids = [idx0, idx1, idx2, idx3]
+
+        # =================================
+        # 读取4个patch
+        # =================================
+
+        y_patches = np.asarray(
+            y_data[patch_ids]
+        ).copy()
+
+        depth_patches = np.asarray(
+            depth_data[patch_ids]
+        ).copy()
+
+        # =================================
+        # 读取对应的全图坐标
+        # =================================
+
+        patch_positions = self.positions[patch_ids].copy()
+
+        # =================================
+        # 生成全局归一化坐标图
+        # 通道0：全图归一化y坐标
+        # 通道1：全图归一化x坐标
+        # =================================
+
+        P = self.patch_size
+
+        pos_maps = np.empty(
+            (4, 2, P, P),
+            dtype=np.float32
+        )
+
+        for i, (y0, x0) in enumerate(patch_positions):
+
+            yy = (
+                np.arange(P, dtype=np.float32) + y0
+            ) / self.image_height
+
+            xx = (
+                np.arange(P, dtype=np.float32) + x0
+            ) / self.image_width
+
+            pos_maps[i, 0] = np.broadcast_to(
+                yy[:, None], (P, P)
+            )
+
+            pos_maps[i, 1] = np.broadcast_to(
+                xx[None, :], (P, P)
+            )
+
+        # =================================
+        # 转换为Tensor
+        # =================================
+
+        y_patches = torch.from_numpy(
+            y_patches[:, None]
+        ).float()
+
+        depth_patches = torch.from_numpy(
+            depth_patches[:, None]
+        ).float()
+
+        pos_maps = torch.from_numpy(pos_maps)
+
+        patch_positions = torch.from_numpy(
+            patch_positions.astype(np.int64)
+        )
+
+        return (
+            y_patches,
+
+
+for y, depth, pos, positions, image_idx in train_loader:
+
+    # [B, 4, 1, 518, 518]
+    # [B, 4, 2, 518, 518]
+
+    B = y.shape[0]
+
+    # 将4个patch展平，统一送入网络
+    y = y.flatten(0, 1).cuda(non_blocking=True)
+    depth = depth.flatten(0, 1).cuda(non_blocking=True)
+    pos = pos.flatten(0, 1).cuda(non_blocking=True)
+
+    # 模型预测
+    pred = model(y, pos)
+
+    # 输出形状预期：[B*4, 1, 518, 518]
+
+    # GT损失
+    loss_depth = criterion(pred, depth)
+
+    # 恢复2×2结构，方便计算重叠一致性
+    pred_group = pred.reshape(
+        B, 4, 1, 518, 518
+    )
+
+    # 后面计算横向和纵向重叠区域损失
+    # pred_group[:, 0] 和 pred_group[:, 1]
+    # pred_group[:, 2] 和 pred_group[:, 3]
+    # pred_group[:, 0] 和 pred_group[:, 2]
+    # pred_group[:, 1] 和 pred_group[:, 3]
+       
