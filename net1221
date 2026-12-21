@@ -1,0 +1,337 @@
+
+import torch
+from torch.utils.data import Dataset
+import random
+
+
+class RandomAdjacentPatchDataset(Dataset):
+
+    def __init__(
+        self,
+        blur_images,
+        depth_images,
+        samples_per_image=4,
+        patch_size=518,
+        stride=345,
+        original_h=3672,
+        original_w=5496
+    ):
+        self.blur_images = blur_images
+        self.depth_images = depth_images
+
+        self.patch_size = patch_size
+        self.stride = stride
+
+        self.H = original_h
+        self.W = original_w
+
+        self.samples_per_image = samples_per_image
+
+        assert len(blur_images) == len(depth_images)
+
+        # 每张原图每个 epoch 随机采样多少组
+        self.length = len(blur_images) * samples_per_image
+
+        # 全局坐标基础网格
+        yy = torch.arange(patch_size).float()
+        xx = torch.arange(patch_size).float()
+
+        self.yy = yy
+        self.xx = xx
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, index):
+
+        image_id = index // self.samples_per_image
+
+        blur = self.blur_images[image_id]
+        depth = self.depth_images[image_id]
+
+        P = self.patch_size
+        S = self.stride
+
+        # 随机选取2×2组Patch的左上角
+        max_y = self.H - P - S
+        max_x = self.W - P - S
+
+        y0 = random.randint(0, max_y)
+        x0 = random.randint(0, max_x)
+
+        # 4个Patch的全局起点
+        positions = [
+            (y0,     x0),
+            (y0,     x0 + S),
+            (y0 + S, x0),
+            (y0 + S, x0 + S)
+        ]
+
+        blur_patches = []
+        depth_patches = []
+        position_maps = []
+
+        for py, px in positions:
+
+            blur_patch = blur[
+                :,
+                py:py+P,
+                px:px+P
+            ]
+
+            depth_patch = depth[
+                :,
+                py:py+P,
+                px:px+P
+            ]
+
+            # 全图归一化坐标
+            y_coord = (self.yy + py) / self.H
+            x_coord = (self.xx + px) / self.W
+
+            pos = torch.empty(2, P, P)
+
+            pos[0] = y_coord[:, None].expand(P, P)
+            pos[1] = x_coord[None, :].expand(P, P)
+
+            blur_patches.append(blur_patch)
+            depth_patches.append(depth_patch)
+            position_maps.append(pos)
+
+        return (
+            torch.stack(blur_patches),       # [4,C,518,518]
+            torch.stack(depth_patches),      # [4,1,518,518]
+            torch.stack(position_maps),      # [4,2,518,518]
+            torch.tensor(positions, dtype=torch.long),
+            image_id
+        )
+
+
+from torch.utils.data import DataLoader
+
+dataset = RandomAdjacentPatchDataset(
+    blur_images=blur_images,
+    depth_images=depth_images,
+    samples_per_image=4,
+    patch_size=518,
+    stride=345
+)
+
+dataloader = DataLoader(
+    dataset,
+    batch_size=2,
+    shuffle=True,
+    num_workers=4,
+    pin_memory=True,
+    drop_last=True
+)
+
+
+
+import torch
+import torch.nn.functional as F
+
+
+def overlap_depth_loss(pred, gt, valid_mask, stride=345):
+
+    P = pred.shape[-1]
+    overlap = P - stride
+
+    # pred: [B,4,1,P,P]
+    # gt:   [B,4,1,P,P]
+
+    pairs = [
+        (0, 1, "horizontal"),
+        (2, 3, "horizontal"),
+        (0, 2, "vertical"),
+        (1, 3, "vertical")
+    ]
+
+    loss_sum = 0.0
+    num_pairs = 0
+
+    for a, b, direction in pairs:
+
+        if direction == "horizontal":
+
+            pa = pred[:, a, :, :, stride:]
+            pb = pred[:, b, :, :, :overlap]
+
+            ga = gt[:, a, :, :, stride:]
+            gb = gt[:, b, :, :, :overlap]
+
+            ma = valid_mask[:, a, :, :, stride:]
+            mb = valid_mask[:, b, :, :, :overlap]
+
+        else:
+
+            pa = pred[:, a, :, stride:, :]
+            pb = pred[:, b, :, :overlap, :]
+
+            ga = gt[:, a, :, stride:, :]
+            gb = gt[:, b, :, :overlap, :]
+
+            ma = valid_mask[:, a, :, stride:, :]
+            mb = valid_mask[:, b, :, :overlap, :]
+
+        mask = ma & mb
+
+        if mask.any():
+
+            # 同一个物理位置的GT应该一致
+            mask = mask & (torch.abs(ga - gb) < 1e-5)
+
+            if mask.any():
+                loss = (
+                    torch.abs(pa - pb) * mask.float()
+                ).sum() / mask.sum().clamp_min(1)
+
+                loss_sum = loss_sum + loss
+                num_pairs += 1
+
+    if num_pairs == 0:
+        return pred.sum() * 0.0
+
+    return loss_sum / num_pairs
+
+
+def feature_overlap_loss(
+    feat,
+    stride=345,
+    patch_size=518
+):
+    """
+    feat: [B,4,64,296,296]
+    先映射到输入Patch尺寸，再按全局位置取重叠区域。
+    """
+
+    B, K, C, Hf, Wf = feat.shape
+
+    feat = feat.reshape(B*K, C, Hf, Wf)
+
+    feat = F.interpolate(
+        feat,
+        size=(patch_size, patch_size),
+        mode="bilinear",
+        align_corners=True
+    )
+
+    feat = feat.reshape(
+        B, K, C, patch_size, patch_size
+    )
+
+    overlap = patch_size - stride
+
+    pairs = [
+        (0, 1, "horizontal"),
+        (2, 3, "horizontal"),
+        (0, 2, "vertical"),
+        (1, 3, "vertical")
+    ]
+
+    loss_sum = 0.0
+
+    for a, b, direction in pairs:
+
+        if direction == "horizontal":
+            fa = feat[:, a, :, :, stride:]
+            fb = feat[:, b, :, :, :overlap]
+        else:
+            fa = feat[:, a, :, stride:, :]
+            fb = feat[:, b, :, :overlap, :]
+
+        fa = F.normalize(fa, dim=1)
+        fb = F.normalize(fb, dim=1)
+
+        loss = 1.0 - (fa * fb).sum(dim=1)
+
+        loss_sum = loss_sum + loss.mean()
+
+    return loss_sum / len(pairs)
+
+
+def train_one_epoch(
+    model,
+    dataloader,
+    optimizer,
+    device
+):
+
+    model.train()
+
+    total_loss = 0.0
+
+    for blur, depth, position, positions, image_id in dataloader:
+
+        blur = blur.to(device, non_blocking=True)
+        depth = depth.to(device, non_blocking=True)
+        position = position.to(device, non_blocking=True)
+
+        B, K, C, P, _ = blur.shape
+
+        # [B,4,C,P,P] -> [B*4,C,P,P]
+        blur = blur.reshape(B*K, C, P, P)
+        depth = depth.reshape(B*K, 1, P, P)
+        position = position.reshape(B*K, 2, P, P)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        # 模型返回深度和path1
+        pred, path1 = model(
+            blur,
+            position
+        )
+
+        pred = pred.reshape(B, K, 1, P, P)
+
+        path1 = path1.reshape(
+            B, K, path1.shape[1],
+            path1.shape[2], path1.shape[3]
+        )
+
+        depth = depth.reshape(B, K, 1, P, P)
+
+        # 有效深度掩码，根据你的GT有效值定义调整
+        valid_mask = (
+            torch.isfinite(depth) &
+            (depth > 0)
+        )
+
+        depth = torch.nan_to_num(
+            depth, nan=0.0, posinf=0.0, neginf=0.0
+        )
+
+        # 绝对深度监督
+        metric_loss = (
+            torch.abs(pred - depth) *
+            valid_mask.float()
+        ).sum() / valid_mask.sum().clamp_min(1)
+
+        # 最终深度重叠一致性
+        depth_cons_loss = overlap_depth_loss(
+            pred,
+            depth,
+            valid_mask,
+            stride=345
+        )
+
+        # path1 特征一致性
+        feat_cons_loss = feature_overlap_loss(
+            path1,
+            stride=345,
+            patch_size=P
+        )
+
+        loss = (
+            metric_loss
+            + 0.1 * depth_cons_loss
+            + 0.05 * feat_cons_loss
+        )
+
+        loss.backward()
+        optimizer.step()
+
+        total_loss += loss.item()
+
+    return total_loss / len(dataloader)
+
