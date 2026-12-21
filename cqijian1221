@@ -1,0 +1,157 @@
+
+import torch
+import math
+
+
+def get_patch_starts(
+    length,
+    patch_size=518,
+    overlap_ratio=0.5
+):
+    """
+    生成均匀分布的 Patch 起点。
+    保证覆盖整张图，最后一个 Patch 与图像边缘对齐。
+    """
+
+    assert length >= patch_size
+
+    max_start = length - patch_size
+
+    stride = patch_size * (1 - overlap_ratio)
+
+    num_intervals = math.ceil(max_start / stride)
+
+    starts = torch.linspace(
+        0,
+        max_start,
+        num_intervals + 1
+    ).round().long().tolist()
+
+    return starts
+
+
+def caijian(
+    image,
+    patch_size=518,
+    original_h=3672,
+    original_w=5496,
+    overlap_ratio=0.5
+):
+    """
+    image: [C,H,W]，也支持 [H,W]
+    返回：
+        image_patches: [N,C,518,518]
+        position_maps: [N,2,518,518]
+        positions_xy: 每个 Patch 的全局起点 (y,x)
+    """
+
+    if image.ndim == 2:
+        image = image.unsqueeze(0)
+
+    C, H, W = image.shape
+
+    assert H == original_h and W == original_w
+
+    device = image.device
+    dtype = torch.float32
+
+    y_stats = get_patch_starts(
+        H, patch_size, overlap_ratio
+    )
+
+    x_stats = get_patch_starts(
+        W, patch_size, overlap_ratio
+    )
+
+    positions_xy = [
+        (y, x)
+        for y in y_stats
+        for x in x_stats
+    ]
+
+    # 裁剪 Patch
+    image_patches = []
+
+    for y0, x0 in positions_xy:
+
+        image_patch = image[
+            :,
+            y0:y0 + patch_size,
+            x0:x0 + patch_size
+        ]
+
+        image_patches.append(image_patch)
+
+    image_patches = torch.stack(
+        image_patches,
+        dim=0
+    )
+
+    # 生成全局坐标编码
+    yy = torch.arange(
+        patch_size,
+        device=device,
+        dtype=dtype
+    )
+
+    xx = torch.arange(
+        patch_size,
+        device=device,
+        dtype=dtype
+    )
+
+    position_maps = []
+
+    for y0, x0 in positions_xy:
+
+        y_coord = (yy + y0) / original_h
+        x_coord = (xx + x0) / original_w
+
+        pos = torch.empty(
+            2,
+            patch_size,
+            patch_size,
+            device=device,
+            dtype=dtype
+        )
+
+        pos[0] = y_coord[:, None].expand(
+            patch_size, patch_size
+        )
+
+        pos[1] = x_coord[None, :].expand(
+            patch_size, patch_size
+        )
+
+        position_maps.append(pos)
+
+    position_maps = torch.stack(
+        position_maps,
+        dim=0
+    )
+
+    return image_patches, position_maps, positions_xy
+
+
+# =========================
+# 使用示例
+# =========================
+
+image = torch.randn(
+    1, 3672, 5496,
+    device="cuda"
+)
+
+image_patches, position_maps, positions_xy = caijian(
+    image,
+    patch_size=518,
+    original_h=3672,
+    original_w=5496,
+    overlap_ratio=0.5
+)
+
+print("Patch:", image_patches.shape)
+print("Position:", position_maps.shape)
+print("数量:", len(positions_xy))
+print("Y:", sorted(set(y for y, x in positions_xy)))
+print("X:", sorted(set(x for y, x in positions_xy)))
