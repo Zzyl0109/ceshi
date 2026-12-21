@@ -1,0 +1,237 @@
+
+import torch
+import torch.nn.functional as F
+
+
+def overlap_consistency_loss(
+    pred_group,
+    positions,
+    patch_size=518
+):
+    """
+    pred_group: [B, 4, 1, 518, 518]
+    positions:  [B, 4, 2]，顺序为(y, x)
+
+    计算四组相邻patch的重叠区域一致性
+    """
+
+    B = pred_group.shape[0]
+
+    pairs = [
+        (0, 1),
+        (2, 3),
+        (0, 2),
+        (1, 3)
+    ]
+
+    total_loss = 0.0
+    valid_pairs = 0
+
+    for b in range(B):
+
+        for ia, ib in pairs:
+
+            ya, xa = positions[b, ia]
+            yb, xb = positions[b, ib]
+
+            ya = int(ya.item())
+            xa = int(xa.item())
+
+            yb = int(yb.item())
+            xb = int(xb.item())
+
+            # 两个patch在全图中的交集
+            y_start = max(ya, yb)
+            x_start = max(xa, xb)
+
+            y_end = min(
+                ya + patch_size,
+                yb + patch_size
+            )
+
+            x_end = min(
+                xa + patch_size,
+                xb + patch_size
+            )
+
+            # 没有重叠
+            if y_end <= y_start or x_end <= x_start:
+                continue
+
+            # Patch A中的局部坐标
+            ay1 = y_start - ya
+            ax1 = x_start - xa
+
+            ay2 = y_end - ya
+            ax2 = x_end - xa
+
+            # Patch B中的局部坐标
+            by1 = y_start - yb
+            bx1 = x_start - xb
+
+            by2 = y_end - yb
+            bx2 = x_end - xb
+
+            pred_a = pred_group[
+                b, ia, :, ay1:ay2, ax1:ax2
+            ]
+
+            pred_b = pred_group[
+                b, ib, :, by1:by2, bx1:bx2
+            ]
+
+            # Charbonnier loss，比直接L1稍微平滑
+            diff = torch.sqrt(
+                (pred_a - pred_b).square() + 1e-6
+            )
+
+            total_loss += diff.mean()
+            valid_pairs += 1
+
+    if valid_pairs == 0:
+        return pred_group.sum() * 0.0
+
+    return total_loss / valid_pairs
+
+
+def metric_depth_loss(pred, gt):
+
+    # 有效深度
+    mask = (
+        torch.isfinite(gt) &
+        (gt > 0)
+    )
+
+    if mask.sum() == 0:
+        return pred.sum() * 0.0
+
+    loss = torch.abs(pred[mask] - gt[mask])
+
+    return loss.mean()
+
+
+    
+import torch
+import torch.nn.functional as F
+
+
+# 损失权重
+lambda_overlap = 0.1
+
+model.train()
+
+for epoch in range(num_epochs):
+
+    total_loss_sum = 0.0
+    total_depth_sum = 0.0
+    total_overlap_sum = 0.0
+
+    for y, depth, pos, positions, image_idx in train_loader:
+
+        # =====================================
+        # 1. 数据移动到GPU
+        # =====================================
+
+        y = y.cuda(non_blocking=True)
+        depth = depth.cuda(non_blocking=True)
+        pos = pos.cuda(non_blocking=True)
+        positions = positions.cuda(non_blocking=True)
+
+        B = y.shape[0]
+
+        # =====================================
+        # 2. 展平4个patch
+        # =====================================
+
+        # [B,4,1,518,518]
+        y = y.flatten(0, 1)
+
+        # [B,4,1,518,518]
+        depth = depth.flatten(0, 1)
+
+        # [B,4,2,518,518]
+        pos = pos.flatten(0, 1)
+
+        # =====================================
+        # 3. DA2输入预处理
+        # =====================================
+
+        y = prepare_da_input(y)
+
+        # =====================================
+        # 4. 前向传播
+        # =====================================
+
+        optimizer.zero_grad(set_to_none=True)
+
+        pred = model(y, pos)
+
+        # 如果模型输出是[B*4,518,518]
+        # 增加一个通道维度
+        if pred.ndim == 3:
+            pred = pred.unsqueeze(1)
+
+        # =====================================
+        # 5. 恢复2×2结构
+        # =====================================
+
+        pred_group = pred.reshape(
+            B, 4, 1, 518, 518
+        )
+
+        depth_group = depth.reshape(
+            B, 4, 1, 518, 518
+        )
+
+        # =====================================
+        # 6. 绝对深度损失
+        # =====================================
+
+        loss_depth = metric_depth_loss(
+            pred_group,
+            depth_group
+        )
+
+        # =====================================
+        # 7. 重叠一致性损失
+        # =====================================
+
+        loss_overlap = overlap_consistency_loss(
+            pred_group,
+            positions,
+            patch_size=518
+        )
+
+        # =====================================
+        # 8. 总损失
+        # =====================================
+
+        loss = (
+            loss_depth +
+            lambda_overlap * loss_overlap
+        )
+
+        # =====================================
+        # 9. 反向传播
+        # =====================================
+
+        loss.backward()
+
+        optimizer.step()
+
+        # =====================================
+        # 10. 统计
+        # =====================================
+
+        total_loss_sum += loss.item()
+        total_depth_sum += loss_depth.item()
+        total_overlap_sum += loss_overlap.item()
+
+    n = len(train_loader)
+
+    print(
+        f"Epoch [{epoch+1}/{num_epochs}] "
+        f"Total: {total_loss_sum/n:.6f} | "
+        f"Depth: {total_depth_sum/n:.6f} | "
+        f"Overlap: {total_overlap_sum/n:.6f}"
+    )
