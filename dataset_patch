@@ -2,6 +2,206 @@
 import os
 import numpy as np
 import torch
+
+from collections import OrderedDict
+from torch.utils.data import Dataset, DataLoader, Sampler
+
+
+# =========================================================
+# Dataset
+# =========================================================
+
+class PatchDataset(Dataset):
+
+    def __init__(
+        self,
+        y_dir,
+        depth_dir,
+        position_path,
+        image_height=3672,
+        image_width=5496,
+        patch_size=518,
+        cache_size=2
+    ):
+
+        self.y_dir = y_dir
+        self.depth_dir = depth_dir
+
+        self.image_height = image_height
+        self.image_width = image_width
+        self.patch_size = patch_size
+        self.cache_size = cache_size
+
+        # 读取公共位置
+        self.positions = np.load(position_path)
+
+        # 获取文件名
+        self.image_files = sorted(
+            [
+                f for f in os.listdir(y_dir)
+                if f.endswith(".npy")
+            ],
+            key=lambda x: int(os.path.splitext(x)[0])
+        )
+
+        depth_files = sorted(
+            [
+                f for f in os.listdir(depth_dir)
+                if f.endswith(".npy")
+            ],
+            key=lambda x: int(os.path.splitext(x)[0])
+        )
+
+        assert self.image_files == depth_files, \
+            "输入图像和深度图文件名不匹配！"
+
+        # 网格信息
+        self.y_starts = np.unique(self.positions[:, 0])
+        self.x_starts = np.unique(self.positions[:, 1])
+
+        self.ny = len(self.y_starts)
+        self.nx = len(self.x_starts)
+
+        assert len(self.positions) == self.ny * self.nx
+
+        # 检查位置排列顺序
+        expected = np.array(
+            [[y, x] for y in self.y_starts for x in self.x_starts]
+        )
+
+        assert np.array_equal(self.positions, expected), \
+            "positions.npy 必须按照行优先排列！"
+
+        self.num_combinations = (self.ny - 1) * (self.nx - 1)
+
+        # 每个worker独立缓存
+        self.cache = OrderedDict()
+
+        print("原始图像数量:", len(self.image_files))
+        print("网格大小:", self.ny, "×", self.nx)
+        print("每张图patch数量:", len(self.positions))
+        print("每张图相邻组合数量:", self.num_combinations)
+
+    def __len__(self):
+        # Sampler负责决定每个epoch采样多少个组合
+        return len(self.image_files) * self.num_combinations
+
+    def load_image(self, image_idx):
+
+        if image_idx in self.cache:
+
+            self.cache.move_to_end(image_idx)
+
+            return self.cache[image_idx]
+
+        filename = self.image_files[image_idx]
+
+        y_path = os.path.join(self.y_dir, filename)
+        depth_path = os.path.join(self.depth_dir, filename)
+
+        y_data = np.load(y_path, mmap_mode="r")
+        depth_data = np.load(depth_path, mmap_mode="r")
+
+        self.cache[image_idx] = (y_data, depth_data)
+
+        if len(self.cache) > self.cache_size:
+            self.cache.popitem(last=False)
+
+        return y_data, depth_data
+
+    def __getitem__(self, key):
+
+        # key = (image_idx, combination_idx)
+        image_idx, combination_idx = key
+
+        y_data, depth_data = self.load_image(image_idx)
+
+        # ==========================================
+        # 根据组合编号找到2×2相邻patch
+        # ==========================================
+
+        row = combination_idx // (self.nx - 1)
+        col = combination_idx % (self.nx - 1)
+
+        idx0 = row * self.nx + col
+        idx1 = idx0 + 1
+
+        idx2 = idx0 + self.nx
+        idx3 = idx2 + 1
+
+        patch_ids = [idx0, idx1, idx2, idx3]
+
+        # ==========================================
+        # 读取patch
+        # ==========================================
+
+        y_patches = np.asarray(
+            y_data[patch_ids]
+        ).copy()
+
+        depth_patches = np.asarray(
+            depth_data[patch_ids]
+        ).copy()
+
+        patch_positions = self.positions[patch_ids].copy()
+
+        # ==========================================
+        # 生成全图归一化坐标
+        # 通道0：y
+        # 通道1：x
+        # ==========================================
+
+        P = self.patch_size
+
+        pos_maps = np.empty(
+            (4, 2, P, P),
+            dtype=np.float32
+        )
+
+        for i, (y0, x0) in enumerate(patch_positions):
+
+            yy = (
+                np.arange(P, dtype=np.float32) + y0
+            ) / self.image_height
+
+            xx = (
+                np.arange(P, dtype=np.float32) + x0
+            ) / self.image_width
+
+            pos_maps[i, 0] = yy[:, None]
+            pos_maps[i, 1] = xx[None, :]
+
+        # ==========================================
+        # 转Tensor
+        # ==========================================
+
+        y_patches = torch.from_numpy(
+            y_patches[:, None]
+        ).float()
+
+        depth_patches = torch.from_numpy(
+            depth_patches[:, None]
+        ).float()
+
+        pos_maps = torch.from_numpy(pos_maps)
+
+        patch_positions = torch.from_numpy(
+            patch_positions.astype(np.int64)
+        )
+
+        return (
+            y_patches,
+            depth_patches,
+            pos_maps,
+            patch_positions,
+            image_idx
+        )
+
+
+# ===
+import os
+import numpy as np
+import torch
 from torch.utils.data import Dataset
 from collections import OrderedDict
 
