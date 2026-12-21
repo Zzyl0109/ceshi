@@ -1,0 +1,136 @@
+
+import os
+import numpy as np
+import tifffile
+from tqdm import tqdm
+
+# =========================
+# 路径
+# =========================
+blur_dir = "./dataset/blur"
+depth_dir = "./dataset/depth"
+
+save_dir = "./patch_dataset"
+blur_save_dir = os.path.join(save_dir, "blur_patches")
+depth_save_dir = os.path.join(save_dir, "depth_patches")
+
+os.makedirs(blur_save_dir, exist_ok=True)
+os.makedirs(depth_save_dir, exist_ok=True)
+
+# =========================
+# 参数
+# =========================
+PATCH_SIZE = 518
+OVERLAP_RATIO = 1 / 3
+
+# =========================
+# 生成裁剪位置
+# =========================
+def get_starts(length, patch_size, overlap_ratio):
+
+    max_start = length - patch_size
+    stride = patch_size * (1 - overlap_ratio)
+
+    num_intervals = int(np.ceil(max_start / stride))
+
+    starts = np.linspace(
+        0, max_start,
+        num_intervals + 1
+    ).round().astype(np.int32)
+
+    return starts
+
+
+# =========================
+# 文件名匹配
+# =========================
+blur_files = sorted(
+    [f for f in os.listdir(blur_dir) if f.endswith(".tiff")],
+    key=lambda x: int(os.path.splitext(x)[0])
+)
+
+depth_files = sorted(
+    [f for f in os.listdir(depth_dir) if f.endswith(".tiff")],
+    key=lambda x: int(os.path.splitext(x)[0])
+)
+
+assert blur_files == depth_files, "清晰图像和深度图文件名不匹配！"
+
+# =========================
+# 生成公共位置
+# =========================
+first_img = tifffile.imread(
+    os.path.join(blur_dir, blur_files[0])
+)
+
+H, W = first_img.shape[:2]
+
+ys = get_starts(H, PATCH_SIZE, OVERLAP_RATIO)
+xs = get_starts(W, PATCH_SIZE, OVERLAP_RATIO)
+
+positions = np.array(
+    [[y, x] for y in ys for x in xs],
+    dtype=np.int32
+)
+
+np.save(
+    os.path.join(save_dir, "positions.npy"),
+    positions
+)
+
+print("原图尺寸:", H, W)
+print("Y方向分块数:", len(ys))
+print("X方向分块数:", len(xs))
+print("总patch数:", len(positions))
+
+# =========================
+# 逐张图裁剪并保存
+# =========================
+for filename in tqdm(blur_files):
+
+    blur = tifffile.imread(
+        os.path.join(blur_dir, filename)
+    )
+
+    depth = tifffile.imread(
+        os.path.join(depth_dir, filename)
+    )
+
+    assert blur.shape[:2] == (H, W)
+    assert depth.shape[:2] == (H, W)
+    
+    blur_patches = np.empty(
+        (len(positions), PATCH_SIZE, PATCH_SIZE),
+        dtype=blur.dtype
+    )
+
+    depth_patches = np.empty(
+        (len(positions), PATCH_SIZE, PATCH_SIZE),
+        dtype=depth.dtype
+    )
+
+    for i, (y, x) in enumerate(positions):
+
+        blur_patches[i] = blur[
+            y:y + PATCH_SIZE,
+            x:x + PATCH_SIZE
+        ]
+
+        depth_patches[i] = depth[
+            y:y + PATCH_SIZE,
+            x:x + PATCH_SIZE
+        ]
+
+    image_id = os.path.splitext(filename)[0]
+
+    np.save(
+        os.path.join(blur_save_dir, image_id + ".npy"),
+        blur_patches
+    )
+
+    np.save(
+        os.path.join(depth_save_dir, image_id + ".npy"),
+        depth_patches
+    )
+
+print("所有图像裁剪完成！")
