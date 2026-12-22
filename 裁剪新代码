@@ -1,0 +1,48 @@
+def caijian(image, patch_size=518,
+            original_h=3672, original_w=5496):
+
+    stride = patch_size * (2 / 3)
+
+    num_y = int(np.ceil((original_h - patch_size) / stride)) + 1
+    num_x = int(np.ceil((original_w - patch_size) / stride)) + 1
+
+    y_start = np.round(
+        np.linspace(0, original_h - patch_size, num_y)
+    ).astype(int)
+
+    x_start = np.round(
+        np.linspace(0, original_w - patch_size, num_x)
+    ).astype(int)
+
+    positions_xy = [(y, x) for y in y_start for x in x_start]
+
+    image_patches = []
+
+    for y0, x0 in positions_xy:
+        image_patch = image[
+            y0:y0 + patch_size,
+            x0:x0 + patch_size
+        ]
+        image_patches.append(image_patch)
+
+    image_patches = np.stack(image_patches, axis=0)
+
+    # 全图坐标
+    yy, xx = np.meshgrid(
+        np.arange(patch_size, dtype=np.float32),
+        np.arange(patch_size, dtype=np.float32),
+        indexing='ij'
+    )
+
+    position_maps = []
+
+    for y0, x0 in positions_xy:
+        y_coord = (yy + y0) / original_h
+        x_coord = (xx + x0) / original_w
+
+        pos = np.stack([y_coord, x_coord], axis=0)
+        position_maps.append(pos)
+
+    position_maps = np.stack(position_maps, axis=0)
+
+    return image_patches, position_maps, positions_xy
