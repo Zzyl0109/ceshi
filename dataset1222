@@ -1,0 +1,155 @@
+import os
+import numpy as np
+import torch
+from torch.utils.data import Dataset, DataLoader
+
+
+class LocalPatchDataset(Dataset):
+    def __init__(
+        self,
+        blur_dir,
+        depth_dir,
+        position_path,
+        original_h=3672,
+        original_w=5496,
+        patch_size=518
+    ):
+        self.blur_dir = blur_dir
+        self.depth_dir = depth_dir
+
+        self.original_h = original_h
+        self.original_w = original_w
+        self.patch_size = patch_size
+
+        # 获取文件编号，并确保 blur 和 depth 对应
+        blur_files = [
+            f for f in os.listdir(blur_dir)
+            if f.endswith('.npy')
+        ]
+
+        depth_files = [
+            f for f in os.listdir(depth_dir)
+            if f.endswith('.npy')
+        ]
+
+        self.blur_files = sorted(
+            blur_files, key=lambda x: int(os.path.splitext(x)[0])
+        )
+
+        self.depth_files = sorted(
+            depth_files, key=lambda x: int(os.path.splitext(x)[0])
+        )
+
+        assert self.blur_files == self.depth_files, \
+            "blur 和 depth 文件不匹配！"
+
+        # 读取所有 patch 的起始坐标
+        self.positions = np.load(position_path).astype(np.int32)
+
+        self.num_patches = len(self.positions)
+
+        # 检查每张原图的 patch 数量
+        first_blur = np.load(
+            os.path.join(blur_dir, self.blur_files[0]),
+            mmap_mode='r'
+        )
+
+        first_depth = np.load(
+            os.path.join(depth_dir, self.depth_files[0]),
+            mmap_mode='r'
+        )
+
+        assert first_blur.shape == (
+            self.num_patches, patch_size, patch_size
+        )
+
+        assert first_depth.shape == first_blur.shape
+
+        # 生成 patch 内部坐标
+        yy, xx = np.meshgrid(
+            np.arange(patch_size, dtype=np.float32),
+            np.arange(patch_size, dtype=np.float32),
+            indexing='ij'
+        )
+
+        self.yy = yy
+        self.xx = xx
+
+        # 每个 DataLoader worker 独立缓存 mmap 文件
+        self.blur_cache = {}
+        self.depth_cache = {}
+
+    def __len__(self):
+        return len(self.blur_files) * self.num_patches
+
+    def __getitem__(self, index):
+
+        # 当前样本属于哪张原图、哪一个 patch
+        image_idx = index // self.num_patches
+        patch_idx = index % self.num_patches
+
+        # 按需打开对应原图的 patch 文件
+        if image_idx not in self.blur_cache:
+
+            self.blur_cache[image_idx] = np.load(
+                os.path.join(
+                    self.blur_dir,
+                    self.blur_files[image_idx]
+                ),
+                mmap_mode='r'
+            )
+
+            self.depth_cache[image_idx] = np.load(
+                os.path.join(
+                    self.depth_dir,
+                    self.depth_files[image_idx]
+                ),
+                mmap_mode='r'
+            )
+
+        blur_data = self.blur_cache[image_idx]
+        depth_data = self.depth_cache[image_idx]
+
+        # 取出当前 patch
+        blur = np.array(blur_data[patch_idx], dtype=np.float32, copy=True)
+        depth = np.array(depth_data[patch_idx], dtype=np.float32, copy=True)
+
+        # 当前 patch 在原图中的左上角坐标
+        y0, x0 = self.positions[patch_idx]
+
+        # 生成全局归一化坐标
+        y_coord = (self.yy + y0) / self.original_h
+        x_coord = (self.xx + x0) / self.original_w
+
+        pos = np.stack([y_coord, x_coord], axis=0)
+
+        # 转换为 Tensor
+        blur = torch.from_numpy(blur).unsqueeze(0)
+        depth = torch.from_numpy(depth).unsqueeze(0)
+        pos = torch.from_numpy(pos.astype(np.float32))
+
+        return blur, depth, pos
+
+
+  blur_dir = r'D:\shuju05_90_98\data\train\blur_patches'
+depth_dir = r'D:\shuju05_90_98\data\train\depth_patches'
+position_path = r'D:\shuju05_90_98\data\train\positions.npy'
+
+train_dataset = LocalPatchDataset(
+    blur_dir=blur_dir,
+    depth_dir=depth_dir,
+    position_path=position_path,
+    original_h=3672,
+    original_w=5496,
+    patch_size=518
+)
+
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=8,
+    shuffle=True,
+    num_workers=4,
+    pin_memory=True,
+    drop_last=True,
+    persistent_workers=True
+)
