@@ -1,0 +1,206 @@
+# ============================================================
+# 1. 在参数设置中增加
+# ============================================================
+
+# 局部预测在视场中心的权重增强系数
+# 0.0：保持原来的融合策略
+# 0.1：视场中心局部权重提高10%
+# 0.2：视场中心局部权重提高20%
+# 0.3：视场中心局部权重提高30%
+
+CENTER_BOOST = 0.2
+
+
+# ============================================================
+# 2. 替换原来的 collect_global_constraints 函数
+# ============================================================
+
+def collect_global_constraints(
+        patches,
+        boxes,
+        global_depth,
+        depth_reference
+):
+
+    rng = np.random.default_rng(SEED)
+
+    constraints = []
+
+    global_depth = resize_global_depth(
+        global_depth, H, W
+    )
+
+    valid_global = global_depth[
+        np.isfinite(global_depth)
+    ]
+
+    if len(valid_global) == 0:
+        raise ValueError("全局深度图全部无效")
+
+    global_reference = max(
+        float(np.median(valid_global)), 1e-8
+    )
+
+    global_depth = global_depth / global_reference
+
+    global_low = masked_gaussian_blur(
+        global_depth, GLOBAL_SIGMA
+    )
+
+    for i, depth in enumerate(patches):
+
+        y1, y2, x1, x2 = boxes[i]
+
+        global_patch = global_low[y1:y2, x1:x2]
+
+        local_depth = depth / depth_reference
+
+        local_low = masked_gaussian_blur(
+            local_depth, GLOBAL_SIGMA
+        )
+
+        valid = (
+            np.isfinite(global_patch) &
+            np.isfinite(local_low)
+        )
+
+        margin = int(2 * GLOBAL_SIGMA)
+
+        if (
+            margin > 0 and
+            valid.shape[0] > 2 * margin and
+            valid.shape[1] > 2 * margin
+        ):
+
+            valid[:margin, :] = False
+            valid[-margin:, :] = False
+            valid[:, :margin] = False
+            valid[:, -margin:] = False
+
+        indices = np.flatnonzero(valid)
+
+        if len(indices) < MIN_OVERLAP:
+            continue
+
+        if len(indices) > GLOBAL_SAMPLES:
+
+            indices = rng.choice(
+                indices,
+                size=GLOBAL_SAMPLES,
+                replace=False
+            )
+
+        dl = local_low.ravel()[indices]
+        dg = global_patch.ravel()[indices]
+
+        # ====================================================
+        # 新增：根据整个视场的中心位置计算空间权重
+        # ====================================================
+
+        py, px = np.unravel_index(
+            indices, local_low.shape
+        )
+
+        # 恢复原始图像全局坐标
+        global_y = py + y1
+        global_x = px + x1
+
+        # 归一化到 [-1, 1]
+        ny = 2.0 * global_y / (H - 1) - 1.0
+        nx = 2.0 * global_x / (W - 1) - 1.0
+
+        # 二维平滑中心权重
+        # 视场中心为1，视场外围为0
+        center_weight = (
+            (1.0 - ny ** 2) *
+            (1.0 - nx ** 2)
+        )
+
+        center_weight = np.clip(
+            center_weight, 0.0, 1.0
+        )
+
+        # 局部预测相对权重
+        # 中心：1.2
+        # 外围：1.0
+        local_weight = (
+            1.0 + CENTER_BOOST * center_weight
+        )
+
+        # 降低视场中心的全局深度约束强度
+        # 保持局部重叠一致性约束不变
+        global_weight = 1.0 / local_weight
+
+        constraints.append(
+            (
+                i,
+                dl.astype(np.float64),
+                dg.astype(np.float64),
+                global_weight.astype(np.float64)
+            )
+        )
+
+    if len(constraints) == 0:
+        raise ValueError("没有有效的全局结构约束")
+
+    return constraints, global_reference
+
+
+# ============================================================
+# 3. 将原来 optimize_scale_shift 函数中的
+#    11.2 全局相对结构约束部分替换为以下代码
+#    其余部分全部保持不变
+# ============================================================
+
+    if use_global:
+
+        global_scale_index = 2 * N
+        global_shift_index = 2 * N + 1
+
+        for i, dl, dg, global_weight in global_constraints:
+
+            n = len(dl)
+
+            builder.add_equations(
+
+                columns=[
+                    2 * i,
+                    2 * i + 1,
+                    global_scale_index,
+                    global_shift_index
+                ],
+
+                coefficients=[
+                    dl,
+                    1.0,
+                    -dg,
+                    -1.0
+                ],
+
+                target=np.zeros(n),
+
+                # 引入视场位置相关的空间权重
+                weight=(
+                    LAMBDA_GLOBAL *
+                    global_weight / n
+                )
+            )
+
+
+# ============================================================
+# 方法一：仅局部融合，保持不变
+# 方法二：全局与局部融合，引入视场中心权重
+#
+# CENTER_BOOST = 0.2 时
+#
+# 视场中心：
+#     局部相对权重 = 1.2
+#     全局约束系数 = 0.8333
+#
+# 视场边界：
+#     局部相对权重 = 1.0
+#     全局约束系数 = 1.0
+#
+# 该权重作用于Scale和Shift联合优化过程。
+# 最终拼接方式保持不变。
+# ============================================================
