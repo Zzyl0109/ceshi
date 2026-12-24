@@ -1,0 +1,2056 @@
+"""
+============================================================
+DA2 高分辨率深度图非学习融合
+============================================================
+
+方法一：
+    Local Fusion
+    仅利用局部 Patch 之间的重叠区域，
+    联合优化所有 Patch 的 Scale 和 Shift。
+
+方法二：
+    Global-Local Fusion
+    在方法一的基础上，引入全局深度的低频结构约束。
+    全局深度也具有独立的 Scale 和 Shift，
+    避免直接将全局预测作为绝对深度真值。
+
+最终拼接：
+    使用距离 Patch 中心最近的有效预测值。
+    不使用重叠区域加权平均。
+
+数据结构：
+
+global_depth/
+    0.tiff
+    1.tiff
+    ...
+
+local_depth/
+    0_0.tiff
+    0_1.tiff
+    0_2.tiff
+    1_0.tiff
+    1_1.tiff
+    ...
+
+position/
+    0.tiff
+    1.tiff
+    2.tiff
+    ...
+
+position.shape = [2, 518, 518]
+position[0] = y / H
+position[1] = x / W
+
+假设：
+    坐标从0开始。
+    position为规则矩形坐标网格。
+    全局预测和局部预测均为正向深度，深度越大距离越远。
+    深度为0、负值、NaN、Inf的像素视为无效。
+
+依赖：
+    pip install numpy scipy tifffile opencv-python
+
+代码未运行。
+============================================================
+"""
+
+import os
+import re
+import cv2
+import numpy as np
+import tifffile as tiff
+
+from scipy import sparse
+from scipy.optimize import lsq_linear
+from scipy.sparse.csgraph import connected_components
+
+
+# ============================================================
+# 1. 参数设置
+# ============================================================
+
+GLOBAL_PATH = r"F:\Depth\global_depth"
+LOCAL_PATH = r"F:\Depth\local_depth"
+POSITION_PATH = r"F:\Depth\position"
+
+SAVE_LOCAL_PATH = r"F:\Depth\fusion_local"
+SAVE_GLOBAL_PATH = r"F:\Depth\fusion_global_local"
+
+
+# 原始图像分辨率
+H = 3672
+W = 5496
+
+
+# 运行模式
+# 1：仅局部融合
+# 2：全局 + 局部融合
+# 3：两种方法都运行
+MODE = 3
+
+
+# 每对Patch重叠区域最多采样的像素数量
+# 数量越大，计算量越大
+OVERLAP_SAMPLES = 1024
+
+# 每个Patch参与全局结构约束的采样数量
+GLOBAL_SAMPLES = 512
+
+# 最小有效重叠像素数量
+MIN_OVERLAP = 64
+
+# 鲁棒最小二乘迭代次数
+IRLS_ITER = 5
+
+# Huber鲁棒损失阈值
+# 相对于局部深度中位数的比例
+HUBER_DELTA = 0.02
+
+# 全局深度低通滤波标准差，以原图像素为单位
+GLOBAL_SIGMA = 12
+
+# 重叠区域一致性权重
+LAMBDA_OVERLAP = 1.0
+
+# Scale正则化权重
+LAMBDA_SCALE = 0.01
+
+# Shift正则化权重
+LAMBDA_SHIFT = 0.01
+
+# 全局结构约束权重
+LAMBDA_GLOBAL = 0.2
+
+# 局部尺度系数限制
+SCALE_MIN = 0.3
+SCALE_MAX = 3.0
+
+# 随机种子
+SEED = 42
+
+
+# ============================================================
+# 2. 文件读取
+# ============================================================
+
+def read_depth(path):
+
+    depth = tiff.imread(path)
+
+    depth = np.asarray(depth, dtype=np.float32)
+    depth = np.squeeze(depth)
+
+    if depth.ndim != 2:
+        raise ValueError(
+            f"深度图尺寸错误: {path}, shape={depth.shape}"
+        )
+
+    depth = depth.copy()
+
+    depth[~np.isfinite(depth)] = np.nan
+    depth[depth <= 0] = np.nan
+
+    return depth
+
+
+def get_image_groups(local_path):
+
+    groups = {}
+
+    for filename in os.listdir(local_path):
+
+        match = re.fullmatch(
+            r"(\d+)_(\d+)\.tiff?",
+            filename,
+            re.IGNORECASE
+        )
+
+        if match is None:
+            continue
+
+        image_id = int(match.group(1))
+        patch_id = int(match.group(2))
+
+        if image_id not in groups:
+            groups[image_id] = {}
+
+        if patch_id in groups[image_id]:
+            raise ValueError(
+                f"重复Patch: {image_id}_{patch_id}"
+            )
+
+        groups[image_id][patch_id] = os.path.join(
+            local_path, filename
+        )
+
+    return groups
+
+
+def get_numbered_files(folder):
+
+    files = {}
+
+    for filename in os.listdir(folder):
+
+        match = re.fullmatch(
+            r"(\d+)\.tiff?",
+            filename,
+            re.IGNORECASE
+        )
+
+        if match is not None:
+
+            file_id = int(match.group(1))
+
+            if file_id in files:
+                raise ValueError(
+                    f"重复编号: {folder}, {file_id}"
+                )
+
+            files[file_id] = os.path.join(
+                folder, filename
+            )
+
+    return files
+
+
+# ============================================================
+# 3. 根据position恢复全局坐标
+# ============================================================
+
+def load_positions(position_path, H, W):
+
+    position_files = get_numbered_files(position_path)
+
+    position_dict = {}
+
+    for patch_id, path in sorted(position_files.items()):
+
+        position = tiff.imread(path)
+        position = np.asarray(position, dtype=np.float64)
+        position = np.squeeze(position)
+
+        # 兼容 [518,518,2]
+        if position.ndim == 3 and position.shape[-1] == 2:
+            position = position.transpose(2, 0, 1)
+
+        if position.ndim != 3 or position.shape[0] != 2:
+            raise ValueError(
+                f"Position尺寸错误: {path}, "
+                f"shape={position.shape}"
+            )
+
+        if not np.isfinite(position).all():
+            raise ValueError(
+                f"Position包含无效坐标: {path}"
+            )
+
+        # 恢复原始图像像素坐标
+        pos_y = position[0] * H
+        pos_x = position[1] * W
+
+        # 提取两个方向的坐标轴
+        y_axis = np.median(pos_y, axis=1)
+        x_axis = np.median(pos_x, axis=0)
+
+        # 检查是否为规则矩形网格
+        y_error = np.max(
+            np.abs(pos_y - y_axis[:, None])
+        )
+
+        x_error = np.max(
+            np.abs(pos_x - x_axis[None, :])
+        )
+
+        if y_error > 0.25 or x_error > 0.25:
+            raise ValueError(
+                f"Patch {patch_id} 不是规则矩形坐标网格"
+            )
+
+        if (
+            np.any(np.diff(y_axis) <= 0) or
+            np.any(np.diff(x_axis) <= 0)
+        ):
+            raise ValueError(
+                f"Patch {patch_id} 坐标不严格递增，"
+                f"请检查position精度或通道顺序"
+            )
+
+        # 判断是否为原始分辨率直接裁剪
+        y_direct = np.allclose(
+            y_axis,
+            np.round(y_axis[0]) + np.arange(len(y_axis)),
+            atol=0.01,
+            rtol=0
+        )
+
+        x_direct = np.allclose(
+            x_axis,
+            np.round(x_axis[0]) + np.arange(len(x_axis)),
+            atol=0.01,
+            rtol=0
+        )
+
+        direct_crop = y_direct and x_direct
+
+        if direct_crop:
+
+            y1 = int(round(y_axis[0]))
+            x1 = int(round(x_axis[0]))
+
+            y2 = y1 + len(y_axis)
+            x2 = x1 + len(x_axis)
+
+        else:
+
+            # 规则缩放后的Patch
+            # 使用首尾采样中心以及半个采样间距估计覆盖范围
+
+            dy = np.median(np.diff(y_axis))
+            dx = np.median(np.diff(x_axis))
+
+            y1 = int(np.ceil(y_axis[0] - dy / 2 - 1e-3))
+            y2 = int(np.floor(y_axis[-1] + dy / 2 + 1e-3)) + 1
+
+            x1 = int(np.ceil(x_axis[0] - dx / 2 - 1e-3))
+            x2 = int(np.floor(x_axis[-1] + dx / 2 + 1e-3)) + 1
+
+        y1 = max(0, y1)
+        y2 = min(H, y2)
+
+        x1 = max(0, x1)
+        x2 = min(W, x2)
+
+        if y2 <= y1 or x2 <= x1:
+            raise ValueError(
+                f"Patch {patch_id} 位于原始图像范围之外"
+            )
+
+        position_dict[patch_id] = {
+
+            "box": (y1, y2, x1, x2),
+
+            "y_axis": y_axis,
+            "x_axis": x_axis,
+
+            "direct_crop": direct_crop,
+
+            "shape": (
+                len(y_axis),
+                len(x_axis)
+            )
+        }
+
+    print(
+        f"Position loaded: {len(position_dict)}"
+    )
+
+    return position_dict
+
+
+# ============================================================
+# 4. 将局部深度恢复到原图对应的空间分辨率
+# ============================================================
+
+def restore_patch_depth(depth, position_info):
+
+    y1, y2, x1, x2 = position_info["box"]
+
+    h = y2 - y1
+    w = x2 - x1
+
+    if depth.shape != position_info["shape"]:
+        raise ValueError(
+            f"Patch深度尺寸{depth.shape}与"
+            f"position尺寸{position_info['shape']}不一致"
+        )
+
+    if (
+        position_info["direct_crop"] and
+        depth.shape == (h, w)
+    ):
+        return depth.copy()
+
+    y_axis = position_info["y_axis"]
+    x_axis = position_info["x_axis"]
+
+    # 原图坐标 -> Patch内部浮点坐标
+    map_y = np.interp(
+        np.arange(y1, y2),
+        y_axis,
+        np.arange(len(y_axis))
+    ).astype(np.float32)
+
+    map_x = np.interp(
+        np.arange(x1, x2),
+        x_axis,
+        np.arange(len(x_axis))
+    ).astype(np.float32)
+
+    map_x, map_y = np.meshgrid(map_x, map_y)
+
+    valid = np.isfinite(depth).astype(np.float32)
+
+    depth_valid = np.nan_to_num(
+        depth, nan=0.0
+    ).astype(np.float32)
+
+    numerator = cv2.remap(
+        depth_valid,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE
+    )
+
+    denominator = cv2.remap(
+        valid,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE
+    )
+
+    result = np.full(
+        (h, w), np.nan, dtype=np.float32
+    )
+
+    np.divide(
+        numerator,
+        denominator,
+        out=result,
+        where=denominator > 0.5
+    )
+
+    return result
+
+
+# ============================================================
+# 5. 计算两个Patch之间的重叠区域
+# ============================================================
+
+def get_overlap(box_a, box_b):
+
+    ay1, ay2, ax1, ax2 = box_a
+    by1, by2, bx1, bx2 = box_b
+
+    y1 = max(ay1, by1)
+    y2 = min(ay2, by2)
+
+    x1 = max(ax1, bx1)
+    x2 = min(ax2, bx2)
+
+    if y2 <= y1 or x2 <= x1:
+        return None
+
+    slice_a = (
+        slice(y1 - ay1, y2 - ay1),
+        slice(x1 - ax1, x2 - ax1)
+    )
+
+    slice_b = (
+        slice(y1 - by1, y2 - by1),
+        slice(x1 - bx1, x2 - bx1)
+    )
+
+    return slice_a, slice_b
+
+
+def build_overlap_pairs(boxes):
+
+    pairs = []
+
+    N = len(boxes)
+
+    for i in range(N):
+
+        for j in range(i + 1, N):
+
+            overlap = get_overlap(
+                boxes[i], boxes[j]
+            )
+
+            if overlap is None:
+                continue
+
+            slice_i, slice_j = overlap
+
+            height = (
+                slice_i[0].stop -
+                slice_i[0].start
+            )
+
+            width = (
+                slice_i[1].stop -
+                slice_i[1].start
+            )
+
+            if height * width < MIN_OVERLAP:
+                continue
+
+            pairs.append(
+                (i, j, slice_i, slice_j)
+            )
+
+    return pairs
+
+
+# ============================================================
+# 6. 带有效像素掩膜的低通滤波
+# ============================================================
+
+def masked_gaussian_blur(depth, sigma):
+
+    valid = np.isfinite(depth).astype(np.float32)
+
+    depth_zero = np.nan_to_num(
+        depth, nan=0.0
+    ).astype(np.float32)
+
+    numerator = cv2.GaussianBlur(
+        depth_zero,
+        (0, 0),
+        sigmaX=sigma,
+        sigmaY=sigma
+    )
+
+    denominator = cv2.GaussianBlur(
+        valid,
+        (0, 0),
+        sigmaX=sigma,
+        sigmaY=sigma
+    )
+
+    result = np.full_like(
+        depth, np.nan, dtype=np.float32
+    )
+
+    np.divide(
+        numerator,
+        denominator,
+        out=result,
+        where=denominator > 0.5
+    )
+
+    result[valid == 0] = np.nan
+
+    return result
+
+
+def resize_global_depth(depth, H, W):
+
+    if depth.shape == (H, W):
+        return depth.copy()
+
+    valid = np.isfinite(depth).astype(np.float32)
+
+    depth_zero = np.nan_to_num(
+        depth, nan=0.0
+    ).astype(np.float32)
+
+    numerator = cv2.resize(
+        depth_zero,
+        (W, H),
+        interpolation=cv2.INTER_LINEAR
+    )
+
+    denominator = cv2.resize(
+        valid,
+        (W, H),
+        interpolation=cv2.INTER_LINEAR
+    )
+
+    result = np.full(
+        (H, W), np.nan, dtype=np.float32
+    )
+
+    np.divide(
+        numerator,
+        denominator,
+        out=result,
+        where=denominator > 0.5
+    )
+
+    return result
+
+
+# ============================================================
+# 7. 深度归一化
+# ============================================================
+
+def get_depth_reference(patches):
+
+    """
+    使用所有局部深度的中位数进行统一归一化。
+
+    注意：
+    所有Patch必须使用相同的归一化系数。
+    不能对每个Patch单独进行Min-Max归一化，
+    否则会破坏Patch原始的绝对尺度信息。
+    """
+
+    samples = []
+
+    for depth in patches:
+
+        values = depth[::8, ::8]
+        values = values[np.isfinite(values)]
+
+        if len(values) > 0:
+            samples.append(values)
+
+    if len(samples) == 0:
+        raise ValueError("所有局部深度均无效")
+
+    reference = np.median(
+        np.concatenate(samples)
+    )
+
+    return max(float(reference), 1e-8)
+
+
+# ============================================================
+# 8. 构建重叠区域的深度约束
+# ============================================================
+
+def collect_overlap_constraints(
+        patches,
+        overlap_pairs,
+        depth_reference
+):
+
+    rng = np.random.default_rng(SEED)
+
+    constraints = []
+
+    for i, j, slice_i, slice_j in overlap_pairs:
+
+        depth_i = patches[i][slice_i]
+        depth_j = patches[j][slice_j]
+
+        valid = (
+            np.isfinite(depth_i) &
+            np.isfinite(depth_j)
+        )
+
+        indices = np.flatnonzero(valid)
+
+        if len(indices) < MIN_OVERLAP:
+            continue
+
+        if len(indices) > OVERLAP_SAMPLES:
+
+            indices = rng.choice(
+                indices,
+                size=OVERLAP_SAMPLES,
+                replace=False
+            )
+
+        di = depth_i.ravel()[indices]
+        dj = depth_j.ravel()[indices]
+
+        di = di.astype(np.float64) / depth_reference
+        dj = dj.astype(np.float64) / depth_reference
+
+        constraints.append(
+            (i, j, di, dj)
+        )
+
+    return constraints
+
+
+# ============================================================
+# 9. 构建全局低频结构约束
+# ============================================================
+
+def collect_global_constraints(
+        patches,
+        boxes,
+        global_depth,
+        depth_reference
+):
+
+    rng = np.random.default_rng(SEED)
+
+    constraints = []
+
+    # 全局深度恢复到原始分辨率
+    global_depth = resize_global_depth(
+        global_depth, H, W
+    )
+
+    # 全局深度采用独立的数值归一化
+    # 后续仍然联合求解全局的Scale和Shift
+    valid_global = global_depth[
+        np.isfinite(global_depth)
+    ]
+
+    if len(valid_global) == 0:
+        raise ValueError("全局深度图全部无效")
+
+    global_reference = max(
+        float(np.median(valid_global)),
+        1e-8
+    )
+
+    global_depth = global_depth / global_reference
+
+    # 提取全局低频结构
+    global_low = masked_gaussian_blur(
+        global_depth,
+        GLOBAL_SIGMA
+    )
+
+    for i, depth in enumerate(patches):
+
+        y1, y2, x1, x2 = boxes[i]
+
+        global_patch = global_low[
+            y1:y2, x1:x2
+        ]
+
+        local_depth = depth / depth_reference
+
+        # 提取局部低频结构
+        local_low = masked_gaussian_blur(
+            local_depth,
+            GLOBAL_SIGMA
+        )
+
+        valid = (
+            np.isfinite(global_patch) &
+            np.isfinite(local_low)
+        )
+
+        # 排除局部高斯滤波边界
+        margin = int(2 * GLOBAL_SIGMA)
+
+        if (
+            margin > 0 and
+            valid.shape[0] > 2 * margin and
+            valid.shape[1] > 2 * margin
+        ):
+
+            valid[:margin, :] = False
+            valid[-margin:, :] = False
+            valid[:, :margin] = False
+            valid[:, -margin:] = False
+
+        indices = np.flatnonzero(valid)
+
+        if len(indices) < MIN_OVERLAP:
+            continue
+
+        if len(indices) > GLOBAL_SAMPLES:
+
+            indices = rng.choice(
+                indices,
+                size=GLOBAL_SAMPLES,
+                replace=False
+            )
+
+        dl = local_low.ravel()[indices]
+        dg = global_patch.ravel()[indices]
+
+        constraints.append(
+            (
+                i,
+                dl.astype(np.float64),
+                dg.astype(np.float64)
+            )
+        )
+
+    if len(constraints) == 0:
+        raise ValueError("没有有效的全局结构约束")
+
+    return constraints, global_reference
+
+
+# ============================================================
+# 10. 稀疏矩阵构建
+# ============================================================
+
+class SparseEquationBuilder:
+
+    def __init__(self, num_variables):
+
+        self.num_variables = num_variables
+
+        self.rows = []
+        self.cols = []
+        self.data = []
+
+        self.targets = []
+        self.weights = []
+
+        self.row_count = 0
+
+    def add_equations(
+            self,
+            columns,
+            coefficients,
+            target,
+            weight
+    ):
+
+        target = np.atleast_1d(
+            np.asarray(target, dtype=np.float64)
+        )
+
+        n = len(target)
+
+        row_indices = np.arange(
+            self.row_count,
+            self.row_count + n
+        )
+
+        for col, coeff in zip(
+                columns, coefficients
+        ):
+
+            coeff = np.broadcast_to(
+                np.asarray(coeff, dtype=np.float64),
+                (n,)
+            )
+
+            self.rows.append(row_indices)
+
+            self.cols.append(
+                np.full(n, col, dtype=np.int32)
+            )
+
+            self.data.append(coeff)
+
+        self.targets.append(target)
+
+        self.weights.append(
+            np.broadcast_to(
+                np.asarray(weight, dtype=np.float64),
+                (n,)
+            )
+        )
+
+        self.row_count += n
+
+    def build(self):
+
+        A = sparse.coo_matrix(
+
+            (
+                np.concatenate(self.data),
+
+                (
+                    np.concatenate(self.rows),
+                    np.concatenate(self.cols)
+                )
+            ),
+
+            shape=(
+                self.row_count,
+                self.num_variables
+            )
+
+        ).tocsr()
+
+        b = np.concatenate(self.targets)
+        weights = np.concatenate(self.weights)
+
+        return A, b, weights
+
+
+# ============================================================
+# 11. 联合优化Scale和Shift
+# ============================================================
+
+def optimize_scale_shift(
+        num_patches,
+        overlap_constraints,
+        global_constraints=None
+):
+
+    """
+    方法一优化变量：
+
+        X = [s0,t0,s1,t1,...,sN-1,tN-1]
+
+    方法二优化变量：
+
+        X = [s0,t0,s1,t1,...,sN-1,tN-1,a,b]
+
+    重叠区域约束：
+
+        si*Di + ti - sj*Dj - tj = 0
+
+    全局低频结构约束：
+
+        si*Low(Di) + ti - a*Low(Dg) - b = 0
+
+    参数保真正则：
+
+        si = 1
+        ti = 0
+
+    所有Shift均在归一化深度空间内求解。
+    """
+
+    N = num_patches
+
+    use_global = global_constraints is not None
+
+    num_variables = 2 * N
+
+    if use_global:
+        num_variables += 2
+
+    builder = SparseEquationBuilder(
+        num_variables
+    )
+
+    # --------------------------------------------------------
+    # 11.1 重叠区域一致性约束
+    # --------------------------------------------------------
+
+    graph_rows = []
+    graph_cols = []
+
+    for i, j, di, dj in overlap_constraints:
+
+        n = len(di)
+
+        builder.add_equations(
+
+            columns=[
+                2 * i,
+                2 * i + 1,
+                2 * j,
+                2 * j + 1
+            ],
+
+            coefficients=[
+                di,
+                1.0,
+                -dj,
+                -1.0
+            ],
+
+            target=np.zeros(n),
+
+            weight=LAMBDA_OVERLAP / n
+        )
+
+        graph_rows.extend([i, j])
+        graph_cols.extend([j, i])
+
+    # 检查Patch之间的连通性
+    graph = sparse.coo_matrix(
+
+        (
+            np.ones(len(graph_rows)),
+            (graph_rows, graph_cols)
+        ),
+
+        shape=(N, N)
+
+    ).tocsr()
+
+    num_components, labels = connected_components(
+        graph,
+        directed=False
+    )
+
+    if num_components > 1:
+
+        print(
+            f"警告: 存在{num_components}个独立的Patch连通区域，"
+            f"仅靠重叠信息无法确定不同区域之间的相对尺度。"
+        )
+
+    # --------------------------------------------------------
+    # 11.2 全局相对结构约束
+    # --------------------------------------------------------
+
+    if use_global:
+
+        global_scale_index = 2 * N
+        global_shift_index = 2 * N + 1
+
+        for i, dl, dg in global_constraints:
+
+            n = len(dl)
+
+            builder.add_equations(
+
+                columns=[
+                    2 * i,
+                    2 * i + 1,
+                    global_scale_index,
+                    global_shift_index
+                ],
+
+                coefficients=[
+                    dl,
+                    1.0,
+                    -dg,
+                    -1.0
+                ],
+
+                target=np.zeros(n),
+
+                weight=LAMBDA_GLOBAL / n
+            )
+
+    # 记录数据约束数量
+    # 后面的正则项不参与Huber鲁棒降权
+    num_data_rows = builder.row_count
+
+    # --------------------------------------------------------
+    # 11.3 局部Scale与Shift正则化
+    # --------------------------------------------------------
+
+    for i in range(N):
+
+        # si 接近 1
+        builder.add_equations(
+
+            columns=[2 * i],
+
+            coefficients=[1.0],
+
+            target=[1.0],
+
+            weight=LAMBDA_SCALE
+        )
+
+        # ti 接近 0
+        builder.add_equations(
+
+            columns=[2 * i + 1],
+
+            coefficients=[1.0],
+
+            target=[0.0],
+
+            weight=LAMBDA_SHIFT
+        )
+
+    # --------------------------------------------------------
+    # 11.4 设置尺度与偏移的整体参考
+    # --------------------------------------------------------
+
+    # 防止所有Patch同时缩小尺度来降低一致性损失。
+    #
+    # 方法一：
+    # 每个独立连通区域分别固定平均尺度和平均偏移。
+    #
+    # 方法二：
+    # 所有Patch通过全局深度建立联系，
+    # 使用共同的平均尺度和平均偏移参考。
+
+    if use_global:
+
+        component_groups = [
+            np.arange(N)
+        ]
+
+    else:
+
+        component_groups = [
+
+            np.where(labels == k)[0]
+
+            for k in range(num_components)
+        ]
+
+    for group in component_groups:
+
+        count = len(group)
+
+        # mean(si) ≈ 1
+        builder.add_equations(
+
+            columns=[
+                2 * int(i) for i in group
+            ],
+
+            coefficients=[
+                1.0 / count
+            ] * count,
+
+            target=[1.0],
+
+            weight=100.0 * count
+        )
+
+        # mean(ti) ≈ 0
+        builder.add_equations(
+
+            columns=[
+                2 * int(i) + 1 for i in group
+            ],
+
+            coefficients=[
+                1.0 / count
+            ] * count,
+
+            target=[0.0],
+
+            weight=100.0 * count
+        )
+
+    # --------------------------------------------------------
+    # 11.5 构建稀疏线性方程组
+    # --------------------------------------------------------
+
+    A, b, base_weights = builder.build()
+
+    print(f"优化变量数量: {num_variables}")
+    print(f"约束方程数量: {A.shape[0]}")
+
+    # --------------------------------------------------------
+    # 11.6 设置参数上下界
+    # --------------------------------------------------------
+
+    lower = np.full(
+        num_variables, -np.inf
+    )
+
+    upper = np.full(
+        num_variables, np.inf
+    )
+
+    # 局部Scale必须大于0
+    lower[:2 * N:2] = SCALE_MIN
+    upper[:2 * N:2] = SCALE_MAX
+
+    if use_global:
+
+        # 全局尺度允许更大的调整范围
+        lower[2 * N] = 0.001
+        upper[2 * N] = 100.0
+
+    # --------------------------------------------------------
+    # 11.7 IRLS迭代重加权最小二乘
+    # --------------------------------------------------------
+
+    robust_weights = np.ones_like(
+        base_weights
+    )
+
+    previous_solution = None
+
+    for iteration in range(IRLS_ITER):
+
+        weights = np.sqrt(
+            base_weights * robust_weights
+        )
+
+        A_weighted = A.multiply(
+            weights[:, None]
+        ).tocsr()
+
+        b_weighted = b * weights
+
+        result = lsq_linear(
+
+            A_weighted,
+            b_weighted,
+
+            bounds=(lower, upper),
+
+            method="trf",
+
+            lsq_solver="lsmr",
+
+            tol=1e-7,
+
+            lsmr_tol=1e-8,
+
+            max_iter=100,
+
+            verbose=0
+        )
+
+        if not result.success:
+
+            print(
+                f"警告: 最小二乘求解未完全收敛，"
+                f"{result.message}"
+            )
+
+        solution = result.x
+
+        residual = A @ solution - b
+
+        # Huber鲁棒权重
+        error = np.abs(
+            residual[:num_data_rows]
+        )
+
+        robust_weights[:num_data_rows] = np.minimum(
+
+            1.0,
+
+            HUBER_DELTA / (error + 1e-12)
+        )
+
+        if len(error) > 0:
+
+            print(
+
+                f"IRLS {iteration + 1}/{IRLS_ITER}  "
+
+                f"Mean residual: {error.mean():.6f}  "
+
+                f"Median residual: {np.median(error):.6f}"
+            )
+
+        # 收敛判断
+        if previous_solution is not None:
+
+            change = np.max(
+                np.abs(
+                    solution - previous_solution
+                )
+            )
+
+            if change < 1e-5:
+                break
+
+        previous_solution = solution.copy()
+
+    scales = solution[:2 * N:2]
+    shifts = solution[1:2 * N:2]
+
+    if use_global:
+
+        global_scale = solution[2 * N]
+        global_shift = solution[2 * N + 1]
+
+    else:
+
+        global_scale = None
+        global_shift = None
+
+    return scales, shifts, global_scale, global_shift
+
+
+# ============================================================
+# 12. 校正后拼接
+# ============================================================
+
+def stitch_corrected_patches(
+        patches,
+        boxes,
+        scales,
+        shifts,
+        depth_reference,
+        H,
+        W
+):
+
+    """
+    不使用高斯加权平均。
+    不使用重叠区域直接平均。
+
+    对于每个原始图像像素：
+        从覆盖该像素的所有Patch中，
+        选择相对距离Patch中心最近的有效预测。
+
+    一个像素最终只使用一个Patch的校正结果。
+    """
+
+    fused_depth = np.full(
+        (H, W), np.nan, dtype=np.float32
+    )
+
+    best_distance = np.full(
+        (H, W), np.inf, dtype=np.float32
+    )
+
+    for i, depth in enumerate(patches):
+
+        y1, y2, x1, x2 = boxes[i]
+
+        h, w = depth.shape
+
+        # 恢复到原始深度单位
+        corrected_depth = (
+
+            float(scales[i]) * depth +
+
+            float(shifts[i] * depth_reference)
+        ).astype(np.float32)
+
+        # 计算归一化中心距离
+        yy = (
+
+            np.arange(h, dtype=np.float32)
+
+            - (h - 1) / 2
+
+        ) / max(h / 2, 1)
+
+        xx = (
+
+            np.arange(w, dtype=np.float32)
+
+            - (w - 1) / 2
+
+        ) / max(w / 2, 1)
+
+        distance = (
+
+            yy[:, None] ** 2 +
+
+            xx[None, :] ** 2
+        )
+
+        current_distance = best_distance[
+            y1:y2, x1:x2
+        ]
+
+        current_depth = fused_depth[
+            y1:y2, x1:x2
+        ]
+
+        valid = (
+
+            np.isfinite(corrected_depth) &
+
+            (corrected_depth > 0) &
+
+            (distance < current_distance)
+        )
+
+        current_distance[valid] = distance[valid]
+
+        current_depth[valid] = corrected_depth[valid]
+
+    return fused_depth
+
+
+# ============================================================
+# 13. 计算融合前后的重叠区域误差
+# ============================================================
+
+def evaluate_overlap_error(
+        overlap_constraints,
+        scales,
+        shifts,
+        depth_reference
+):
+
+    before_error = []
+    after_error = []
+
+    for i, j, di, dj in overlap_constraints:
+
+        before = np.mean(
+            np.abs(di - dj)
+        )
+
+        corrected_i = (
+            scales[i] * di + shifts[i]
+        )
+
+        corrected_j = (
+            scales[j] * dj + shifts[j]
+        )
+
+        after = np.mean(
+            np.abs(
+                corrected_i - corrected_j
+            )
+        )
+
+        before_error.append(before)
+        after_error.append(after)
+
+    if len(before_error) == 0:
+
+        print("没有有效重叠区域")
+
+        return
+
+    before_mae = (
+
+        np.mean(before_error) *
+
+        depth_reference
+    )
+
+    after_mae = (
+
+        np.mean(after_error) *
+
+        depth_reference
+    )
+
+    print(
+        f"校正前重叠区域 MAE: {before_mae:.6f}"
+    )
+
+    print(
+        f"校正后重叠区域 MAE: {after_mae:.6f}"
+    )
+
+    if before_mae > 1e-12:
+
+        improvement = (
+
+            (before_mae - after_mae) /
+
+            before_mae * 100
+        )
+
+        print(
+            f"重叠区域误差下降: {improvement:.2f}%"
+        )
+
+    # 注意：
+    # 重叠误差下降表示不同Patch预测更加一致，
+    # 不代表相对于真实深度的误差一定下降。
+
+
+# ============================================================
+# 14. 方法一：仅使用局部深度进行融合
+# ============================================================
+
+def local_fusion(
+        patches,
+        boxes,
+        overlap_constraints,
+        depth_reference
+):
+
+    print("\n========== Method 1: Local Fusion ==========")
+
+    N = len(patches)
+
+    # 联合求解所有局部Patch的Scale和Shift
+    scales, shifts, _, _ = optimize_scale_shift(
+
+        num_patches=N,
+
+        overlap_constraints=overlap_constraints,
+
+        global_constraints=None
+    )
+
+    print(
+        f"Scale range: "
+        f"{scales.min():.6f} ~ {scales.max():.6f}"
+    )
+
+    print(
+        f"Shift range: "
+        f"{shifts.min() * depth_reference:.6f} ~ "
+        f"{shifts.max() * depth_reference:.6f}"
+    )
+
+    # 检查校正效果
+    evaluate_overlap_error(
+
+        overlap_constraints,
+
+        scales,
+
+        shifts,
+
+        depth_reference
+    )
+
+    # 校正后拼接
+    fused_depth = stitch_corrected_patches(
+
+        patches,
+
+        boxes,
+
+        scales,
+
+        shifts,
+
+        depth_reference,
+
+        H,
+
+        W
+    )
+
+    # 没有任何有效Patch覆盖的像素保存为0
+    invalid = ~np.isfinite(fused_depth)
+
+    print(
+        f"未覆盖或无效像素数量: {invalid.sum()}"
+    )
+
+    fused_depth[invalid] = 0
+
+    # 将Shift转换为原始深度单位
+    real_shifts = shifts * depth_reference
+
+    return fused_depth, scales, real_shifts
+
+
+# ============================================================
+# 15. 方法二：全局结构引导的局部深度融合
+# ============================================================
+
+def global_local_fusion(
+        patches,
+        boxes,
+        global_depth,
+        overlap_constraints,
+        depth_reference
+):
+
+    print(
+        "\n========== Method 2: Global-Local Fusion =========="
+    )
+
+    N = len(patches)
+
+    # 提取全局低频结构约束
+    global_constraints, global_reference = (
+        collect_global_constraints(
+
+            patches,
+
+            boxes,
+
+            global_depth,
+
+            depth_reference
+        )
+    )
+
+    # 同时求解：
+    # 每个局部Patch的Scale与Shift
+    # 整张全局深度图共用的Scale与Shift
+
+    scales, shifts, global_scale, global_shift = (
+        optimize_scale_shift(
+
+            num_patches=N,
+
+            overlap_constraints=overlap_constraints,
+
+            global_constraints=global_constraints
+        )
+    )
+
+    # 将全局参数恢复至原始深度单位
+    real_global_scale = (
+
+        global_scale *
+
+        depth_reference /
+
+        global_reference
+    )
+
+    real_global_shift = (
+
+        global_shift *
+
+        depth_reference
+    )
+
+    print(
+        f"Local scale range: "
+        f"{scales.min():.6f} ~ {scales.max():.6f}"
+    )
+
+    print(
+        f"Local shift range: "
+        f"{shifts.min() * depth_reference:.6f} ~ "
+        f"{shifts.max() * depth_reference:.6f}"
+    )
+
+    print(
+        f"Global scale: {real_global_scale:.6f}"
+    )
+
+    print(
+        f"Global shift: {real_global_shift:.6f}"
+    )
+
+    # 检查校正效果
+    evaluate_overlap_error(
+
+        overlap_constraints,
+
+        scales,
+
+        shifts,
+
+        depth_reference
+    )
+
+    # 使用校正后的局部深度进行拼接
+    fused_depth = stitch_corrected_patches(
+
+        patches,
+
+        boxes,
+
+        scales,
+
+        shifts,
+
+        depth_reference,
+
+        H,
+
+        W
+    )
+
+    # 仅在局部深度没有有效覆盖的位置，
+    # 使用经过尺度校正的全局深度补充
+    invalid = ~np.isfinite(fused_depth)
+
+    print(
+        f"需要全局深度补充的像素数量: {invalid.sum()}"
+    )
+
+    if invalid.any():
+
+        global_resized = resize_global_depth(
+
+            global_depth,
+
+            H,
+
+            W
+        )
+
+        corrected_global = (
+
+            real_global_scale * global_resized +
+
+            real_global_shift
+        )
+
+        valid_global = (
+
+            np.isfinite(corrected_global) &
+
+            (corrected_global > 0)
+        )
+
+        fill_mask = invalid & valid_global
+
+        fused_depth[fill_mask] = (
+            corrected_global[fill_mask]
+        )
+
+    fused_depth[~np.isfinite(fused_depth)] = 0
+
+    real_shifts = shifts * depth_reference
+
+    return (
+
+        fused_depth,
+
+        scales,
+
+        real_shifts,
+
+        real_global_scale,
+
+        real_global_shift
+    )
+
+
+# ============================================================
+# 16. 保存优化参数
+# ============================================================
+
+def save_parameters(
+        save_path,
+        image_id,
+        patch_ids,
+        scales,
+        shifts,
+        global_scale=None,
+        global_shift=None
+):
+
+    parameter_path = os.path.join(
+
+        save_path,
+
+        "parameters"
+    )
+
+    os.makedirs(
+        parameter_path,
+        exist_ok=True
+    )
+
+    parameters = np.column_stack(
+
+        (
+            np.asarray(patch_ids),
+
+            scales,
+
+            shifts
+        )
+    )
+
+    np.savetxt(
+
+        os.path.join(
+            parameter_path,
+            f"{image_id}.csv"
+        ),
+
+        parameters,
+
+        delimiter=",",
+
+        header="patch_id,scale,shift",
+
+        comments="",
+
+        fmt=["%d", "%.10f", "%.10f"]
+    )
+
+    if global_scale is not None:
+
+        np.savetxt(
+
+            os.path.join(
+                parameter_path,
+                f"{image_id}_global.csv"
+            ),
+
+            np.array(
+                [[global_scale, global_shift]]
+            ),
+
+            delimiter=",",
+
+            header="global_scale,global_shift",
+
+            comments="",
+
+            fmt="%.10f"
+        )
+
+
+# ============================================================
+# 17. 主函数
+# ============================================================
+
+def main():
+
+    if MODE not in (1, 2, 3):
+        raise ValueError("MODE必须为1、2或3")
+
+    if MODE in (1, 3):
+
+        os.makedirs(
+            SAVE_LOCAL_PATH,
+            exist_ok=True
+        )
+
+    if MODE in (2, 3):
+
+        os.makedirs(
+            SAVE_GLOBAL_PATH,
+            exist_ok=True
+        )
+
+        global_files = get_numbered_files(
+            GLOBAL_PATH
+        )
+
+    # --------------------------------------------------------
+    # 所有原始图像共用position
+    # 因此只需要读取一次
+    # --------------------------------------------------------
+
+    position_dict = load_positions(
+
+        POSITION_PATH,
+
+        H,
+
+        W
+    )
+
+    # 按照原始图像序号对Patch进行分组
+    image_groups = get_image_groups(
+        LOCAL_PATH
+    )
+
+    if len(image_groups) == 0:
+        raise ValueError("没有找到局部深度文件")
+
+    print(
+        f"Total images: {len(image_groups)}"
+    )
+
+    # 相同Patch布局的重叠关系只计算一次
+    overlap_cache = {}
+
+    # --------------------------------------------------------
+    # 逐张原始图像进行融合
+    # --------------------------------------------------------
+
+    for image_id in sorted(image_groups.keys()):
+
+        print("\n")
+        print("=" * 65)
+        print(f"Processing image: {image_id}")
+        print("=" * 65)
+
+        patch_files = image_groups[image_id]
+
+        patch_ids = sorted(
+            patch_files.keys()
+        )
+
+        patches = []
+        boxes = []
+
+        # ----------------------------------------------------
+        # 读取当前图像的全部局部预测
+        # ----------------------------------------------------
+
+        for patch_id in patch_ids:
+
+            if patch_id not in position_dict:
+
+                raise FileNotFoundError(
+
+                    f"找不到Patch {patch_id}对应的position"
+                )
+
+            depth = read_depth(
+
+                patch_files[patch_id]
+            )
+
+            position_info = position_dict[patch_id]
+
+            depth = restore_patch_depth(
+
+                depth,
+
+                position_info
+            )
+
+            patches.append(depth)
+
+            boxes.append(
+                position_info["box"]
+            )
+
+        print(
+            f"Patch数量: {len(patches)}"
+        )
+
+        # ----------------------------------------------------
+        # 获取重叠关系
+        # ----------------------------------------------------
+
+        layout_key = tuple(patch_ids)
+
+        if layout_key not in overlap_cache:
+
+            overlap_cache[layout_key] = (
+                build_overlap_pairs(boxes)
+            )
+
+        overlap_pairs = overlap_cache[layout_key]
+
+        print(
+            f"空间重叠Patch对数量: {len(overlap_pairs)}"
+        )
+
+        # ----------------------------------------------------
+        # 计算统一的深度归一化系数
+        # ----------------------------------------------------
+
+        depth_reference = get_depth_reference(
+            patches
+        )
+
+        print(
+            f"Depth reference: {depth_reference:.6f}"
+        )
+
+        # ----------------------------------------------------
+        # 收集局部重叠区域约束
+        # 两种方法共用完全相同的采样点
+        # ----------------------------------------------------
+
+        overlap_constraints = (
+            collect_overlap_constraints(
+
+                patches,
+
+                overlap_pairs,
+
+                depth_reference
+            )
+        )
+
+        print(
+            f"有效重叠Patch对数量: {len(overlap_constraints)}"
+        )
+
+        # ====================================================
+        # 方法一：仅局部深度融合
+        # ====================================================
+
+        if MODE in (1, 3):
+
+            fused_local, scales, shifts = local_fusion(
+
+                patches,
+
+                boxes,
+
+                overlap_constraints,
+
+                depth_reference
+            )
+
+            save_file = os.path.join(
+
+                SAVE_LOCAL_PATH,
+
+                f"{image_id}.tiff"
+            )
+
+            tiff.imwrite(
+
+                save_file,
+
+                fused_local.astype(np.float32),
+
+                photometric="minisblack"
+            )
+
+            save_parameters(
+
+                SAVE_LOCAL_PATH,
+
+                image_id,
+
+                patch_ids,
+
+                scales,
+
+                shifts
+            )
+
+            print(
+                f"Local fusion saved: {save_file}"
+            )
+
+            del fused_local
+
+        # ====================================================
+        # 方法二：全局 + 局部深度融合
+        # ====================================================
+
+        if MODE in (2, 3):
+
+            if image_id not in global_files:
+
+                raise FileNotFoundError(
+
+                    f"找不到全局深度图: {image_id}.tiff"
+                )
+
+            global_depth = read_depth(
+
+                global_files[image_id]
+            )
+
+            (
+                fused_global,
+
+                scales,
+
+                shifts,
+
+                global_scale,
+
+                global_shift
+
+            ) = global_local_fusion(
+
+                patches,
+
+                boxes,
+
+                global_depth,
+
+                overlap_constraints,
+
+                depth_reference
+            )
+
+            save_file = os.path.join(
+
+                SAVE_GLOBAL_PATH,
+
+                f"{image_id}.tiff"
+            )
+
+            tiff.imwrite(
+
+                save_file,
+
+                fused_global.astype(np.float32),
+
+                photometric="minisblack"
+            )
+
+            save_parameters(
+
+                SAVE_GLOBAL_PATH,
+
+                image_id,
+
+                patch_ids,
+
+                scales,
+
+                shifts,
+
+                global_scale,
+
+                global_shift
+            )
+
+            print(
+                f"Global-local fusion saved: {save_file}"
+            )
+
+            del global_depth
+            del fused_global
+
+        # 释放当前图像占用的内存
+        del patches
+        del overlap_constraints
+
+    print("\nAll images finished.")
+
+
+# ============================================================
+# 18. 程序入口
+# ============================================================
+
+if __name__ == "__main__":
+
+    main()
