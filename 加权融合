@@ -1,0 +1,52 @@
+from pathlib import Path
+import numpy as np
+from tifffile import imread, imwrite
+
+global_dir = Path(r"F:\global_depth")
+local_dir = Path(r"F:\local_depth")
+position_dir = Path(r"F:\position")
+save_dir = Path(r"F:\fusion_depth")
+save_dir.mkdir(parents=True, exist_ok=True)
+
+H, W = 3672, 5496
+
+for file in global_dir.glob("*.tiff"):
+
+    idx = file.stem
+
+    depth_sum = np.zeros((H, W), dtype=np.float32)
+    count = np.zeros((H, W), dtype=np.int32)
+
+    for patch_file in local_dir.glob(f"{idx}_*.tiff"):
+
+        patch_idx = patch_file.stem.split("_")[-1]
+
+        depth = imread(patch_file).astype(np.float32).squeeze()
+        position = imread(position_dir / f"{patch_idx}.tiff")
+
+        # 归一化坐标转换为原图像素坐标
+        y = np.rint(position[0] * H).astype(np.int32)
+        x = np.rint(position[1] * W).astype(np.int32)
+
+        # 筛选有效像素
+        mask = (
+            (y >= 0) & (y < H) &
+            (x >= 0) & (x < W) &
+            np.isfinite(depth)
+        )
+
+        # 累加深度及重叠次数
+        np.add.at(depth_sum, (y[mask], x[mask]), depth[mask])
+        np.add.at(count, (y[mask], x[mask]), 1)
+
+    # 等权重融合：重叠N次，每个预测的权重为1/N
+    result = np.divide(
+        depth_sum,
+        count,
+        out=np.full((H, W), np.nan, dtype=np.float32),
+        where=count > 0
+    )
+
+    imwrite(save_dir / f"{idx}.tiff", result)
+
+    print(f"{idx} 融合完成")
