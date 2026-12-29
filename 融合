@@ -1,0 +1,445 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from torchvision.models.swin_transformer import (
+    SwinTransformerBlock
+)
+
+
+class SwinStage(nn.Module):
+
+    def __init__(
+        self,
+        dim,
+        depth,
+        num_heads,
+        window_size=8
+    ):
+        super().__init__()
+
+        self.blocks = nn.Sequential(
+            *[
+                SwinTransformerBlock(
+                    dim=dim,
+                    num_heads=num_heads,
+                    window_size=[
+                        window_size,
+                        window_size
+                    ],
+                    shift_size=[
+                        0, 0
+                    ] if i % 2 == 0 else [
+                        window_size // 2,
+                        window_size // 2
+                    ],
+                    mlp_ratio=4.0
+                )
+                for i in range(depth)
+            ]
+        )
+
+    def forward(self, x):
+
+        x = x.permute(0, 2, 3, 1)
+
+        x = self.blocks(x)
+
+        return x.permute(0, 3, 1, 2).contiguous( )
+
+
+class HybridPSFEncoder(nn.Module):
+
+    def __init__(self, in_channels=1):
+        super().__init__()
+
+        # 原图 + Y坐标 + X坐标
+        self.stem = ConvBlock(
+            in_channels + 2, 24
+        )
+
+        self.stage1 = nn.Sequential(
+            PSFBlock(24, 7, 1),
+            PSFBlock(24, 7, 2)
+        )
+
+        # 1/2
+        self.down1 = PSFDownsample(24, 48)
+        self.pos1 = PositionCondition(48)
+
+        self.stage2 = nn.Sequential(
+            PSFBlock(48, 7, 1),
+            PSFBlock(48, 7, 2)
+        )
+
+        # 1/4
+        self.down2 = PSFDownsample(48, 96)
+        self.pos2 = PositionCondition(96)
+
+        self.stage3 = nn.Sequential(
+            PSFBlock(96, 7, 1),
+            PSFBlock(96, 7, 2),
+            PSFBlock(96, 7, 1)
+        )
+
+        # 1/8
+        self.down3 = PSFDownsample(96, 192)
+        self.pos3 = PositionCondition(192)
+
+        self.stage4 = SwinStage(
+            dim=192,
+            depth=2,
+            num_heads=6
+        )
+
+        # 1/16
+        self.down4 = PSFDownsample(192, 384)
+        self.pos4 = PositionCondition(384)
+
+        self.stage5 = SwinStage(
+            dim=384,
+            depth=4,
+            num_heads=12
+        )
+
+        # 1/32
+        self.down5 = PSFDownsample(384, 512)
+        self.pos5 = PositionCondition(512)
+
+        self.stage6 = SwinStage(
+            dim=512,
+            depth=4,
+            num_heads=16
+        )
+
+    def forward(self, image, position):
+
+        x = torch.cat(
+            [image, position],
+            dim=1
+        )
+
+        f1 = self.stage1(self.stem(x))
+
+        f2 = self.stage2(
+            self.pos1(
+                self.down1(f1), position
+            )
+        )
+
+        f3 = self.stage3(
+            self.pos2(
+                self.down2(f2), position
+            )
+        )
+
+        f4 = self.stage4(
+            self.pos3(
+                self.down3(f3), position
+            )
+        )
+
+        f5 = self.stage5(
+            self.pos4(
+                self.down4(f4), position
+            )
+        )
+
+        f6 = self.stage6(
+            self.pos5(
+                self.down5(f5), position
+            )
+        )
+
+        return [f1, f2, f3, f4, f5, f6]
+
+
+
+        class DAGlobalEncoder(nn.Module):
+
+    def __init__(self, da_model):
+        super().__init__()
+
+        self.backbone = da_model.pretrained
+
+        head = da_model.depth_head
+
+        self.projects = head.projects
+        self.resize_layers = head.resize_layers
+
+        self.scratch = nn.ModuleList([
+            head.scratch.layer1_rn,
+            head.scratch.layer2_rn,
+            head.scratch.layer3_rn,
+            head.scratch.layer4_rn
+        ])
+
+        self.refine4 = head.scratch.refinenet4
+        self.refine3 = head.scratch.refinenet3
+        self.refine2 = head.scratch.refinenet2
+        self.refine1 = head.scratch.refinenet1
+
+        self.register_buffer(
+            "mean",
+            torch.tensor(
+                [0.485, 0.456, 0.406]
+            ).view(1, 3, 1, 1)
+        )
+
+        self.register_buffer(
+            "std",
+            torch.tensor(
+                [0.229, 0.224, 0.225]
+            ).view(1, 3, 1, 1)
+        )
+
+    def forward(self, x):
+
+        if x.shape[1] == 1:
+            x = x.repeat(1, 3, 1, 1)
+
+        x = F.interpolate(
+            x,
+            size=(518, 518),
+            mode="bilinear",
+            align_corners=False,
+            antialias=True
+        )
+
+        x = (x - self.mean) / self.std
+
+        features = self.backbone.get_intermediate_layers(
+            x,
+            [2, 5, 8, 11],
+            return_class_token=True
+        )
+
+        layers = []
+
+        for i, feature in enumerate(features):
+
+            feat = feature[0]
+
+            B, N, C = feat.shape
+
+            feat = feat.transpose(1, 2).reshape(
+                B, C, 37, 37
+            )
+
+            feat = self.projects[i](feat)
+
+            feat = self.resize_layers[i](feat)
+
+            feat = self.scratch[i](feat)
+
+            layers.append(feat)
+
+        l1, l2, l3, l4 = layers
+
+        g4 = self.refine4(
+            l4,
+            size=l3.shape[-2:]
+        )
+
+        g3 = self.refine3(
+            g4, l3,
+            size=l2.shape[-2:]
+        )
+
+        g2 = self.refine2(
+            g3, l2,
+            size=l1.shape[-2:]
+        )
+
+        g1 = self.refine1(g2, l1)
+
+        return [g1, g2, g3, g4]
+
+
+
+def crop_global_feature(
+    global_feat,
+    box,
+    image_shape,
+    output_size
+):
+
+    x0, y0, x1, y1 = box
+
+    H, W = image_shape
+    h, w = output_size
+
+    device = global_feat.device
+
+    ys = (
+        y0
+        + (torch.arange(h, device=device) + 0.5)
+        * (y1 - y0) / h
+    )
+
+    xs = (
+        x0
+        + (torch.arange(w, device=device) + 0.5)
+        * (x1 - x0) / w
+    )
+
+    ys = 2 * ys / H - 1
+    xs = 2 * xs / W - 1
+
+    yy, xx = torch.meshgrid(
+        ys, xs,
+        indexing="ij"
+    )
+
+    grid = torch.stack(
+        [xx, yy], dim=-1
+    ).unsqueeze(0)
+
+    grid = grid.expand(
+        global_feat.shape[0],
+        -1, -1, -1
+    )
+
+    return F.grid_sample(
+        global_feat,
+        grid.to(global_feat.dtype),
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=False
+    )
+
+
+
+
+
+  class GlobalLocalFusion(nn.Module):
+
+    def __init__(self, local_dim, out_dim):
+        super().__init__()
+
+        self.global_proj = nn.Conv2d(
+            64, local_dim, 1
+        )
+
+        self.gate = nn.Sequential(
+            nn.Conv2d(
+                local_dim * 2,
+                local_dim,
+                1
+            ),
+            nn.Sigmoid()
+        )
+
+        self.fusion = nn.Sequential(
+            nn.Conv2d(
+                local_dim * 2,
+                out_dim,
+                1
+            ),
+            nn.GELU(),
+            PSFBlock(out_dim, 7)
+        )
+
+    def forward(self, local, global_feat):
+
+        g = self.global_proj(global_feat)
+
+        weight = self.gate(
+            torch.cat(
+                [local, g],
+                dim=1
+            )
+        )
+
+        return self.fusion(
+            torch.cat(
+                [local, weight * g],
+                dim=1
+            )
+        )  
+
+
+
+class UpFusion(nn.Module):
+
+    def __init__(self, in_ch, skip_ch, out_ch):
+        super().__init__()
+
+        self.net = nn.Sequential(
+            ConvBlock(
+                in_ch + skip_ch,
+                out_ch
+            ),
+            PSFBlock(out_ch, 3)
+        )
+
+    def forward(self, x, skip):
+
+        x = F.interpolate(
+            x,
+            size=skip.shape[-2:],
+            mode="bilinear",
+            align_corners=False
+        )
+
+        return self.net(
+            torch.cat([x, skip], dim=1)
+        )
+
+
+class PSFDepthDecoder(nn.Module):
+
+    def __init__(self, max_depth):
+        super().__init__()
+
+        self.max_depth = max_depth
+
+        self.fuse6 = GlobalLocalFusion(512, 512)
+        self.fuse5 = GlobalLocalFusion(384, 384)
+        self.fuse4 = GlobalLocalFusion(192, 192)
+        self.fuse3 = GlobalLocalFusion(96, 96)
+
+        self.up5 = UpFusion(512, 384, 384)
+        self.up4 = UpFusion(384, 192, 192)
+        self.up3 = UpFusion(192, 96, 96)
+        self.up2 = UpFusion(96, 48, 48)
+        self.up1 = UpFusion(48, 24, 24)
+
+        # 感知一致性特征投影
+        self.perceptual_head = nn.Conv2d(
+            192, 64, 1
+        )
+
+        self.depth_head = nn.Sequential(
+            ConvBlock(24, 16),
+            nn.Conv2d(16, 1, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, local_feats, global_feats):
+
+        f1, f2, f3, f4, f5, f6 = local_feats
+
+        g1, g2, g3, g4 = global_feats
+
+        f6 = self.fuse6(f6, g4)
+        f5 = self.fuse5(f5, g3)
+        f4 = self.fuse4(f4, g2)
+        f3 = self.fuse3(f3, g1)
+
+        d5 = self.up5(f6, f5)
+        d4 = self.up4(d5, f4)
+        d3 = self.up3(d4, f3)
+        d2 = self.up2(d3, f2)
+        d1 = self.up1(d2, f1)
+
+        depth = (
+            self.depth_head(d1)
+            * self.max_depth
+        )
+
+        perceptual_feat = self.perceptual_head(d4)
+
+        return depth, perceptual_feat
+        
+        
