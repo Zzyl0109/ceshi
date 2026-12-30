@@ -242,4 +242,78 @@ class PatchConsistencyLoss(nn.Module):
         )
 
         # 绝对深度L1
-        loss_depth = self.ma
+        loss_depth = self.masked_l1(
+            pred,
+            gt_patch,
+            mask,
+            weight
+        )
+
+        # 多尺度梯度损失
+        loss_grad = self.gradient_loss(
+            pred,
+            gt_patch,
+            mask,
+            weight
+        )
+
+        return loss_depth, loss_grad
+
+    # ========================================================
+    # 5. Pair损失
+    # ========================================================
+
+    def forward(self, output, gt):
+
+        depth1 = output["depth1"]
+        depth2 = output["depth2"]
+
+        coord1 = output["coord1"]
+        coord2 = output["coord2"]
+
+        image_shape = output["image_shape"]
+
+        loss_depth1, loss_grad1 = (
+            self.patch_supervision(
+                depth1,
+                gt,
+                coord1,
+                image_shape
+            )
+        )
+
+        loss_depth2, loss_grad2 = (
+            self.patch_supervision(
+                depth2,
+                gt,
+                coord2,
+                image_shape
+            )
+        )
+
+        # 两个Patch损失取平均
+        loss_depth = (
+            loss_depth1 + loss_depth2
+        ) / 2
+
+        loss_grad = (
+            loss_grad1 + loss_grad2
+        ) / 2
+
+        # 总损失
+        loss_total = (
+            loss_depth
+            + self.w_grad * loss_grad
+        )
+
+        # 保留原来的返回接口
+        loss_dc = loss_total.new_zeros(())
+        loss_fc = loss_total.new_zeros(())
+
+        return (
+            loss_total,
+            loss_depth,
+            loss_grad,
+            loss_dc,
+            loss_fc
+        )
