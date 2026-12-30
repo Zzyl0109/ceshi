@@ -1,0 +1,1291 @@
+import random
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from torch.utils.checkpoint import checkpoint
+
+from torchvision.models.swin_transformer import (
+    SwinTransformerBlock
+)
+
+
+# ============================================================
+# 1. 分块相关函数
+# ============================================================
+
+def compute_stride(patch_size, overlap):
+
+    stride = max(
+        32,
+        round(patch_size * (1 - overlap) / 32) * 32
+    )
+
+    if stride >= patch_size:
+        raise ValueError("stride必须小于patch_size")
+
+    return stride
+
+
+def get_tile_coords(height, width, patch_size, stride):
+
+    if height < patch_size or width < patch_size:
+        raise ValueError("图像尺寸不能小于patch_size")
+
+    ys = list(
+        range(0, height - patch_size + 1, stride)
+    )
+
+    xs = list(
+        range(0, width - patch_size + 1, stride)
+    )
+
+    # 最后一列、最后一行与图像边界对齐
+    if ys[-1] != height - patch_size:
+        ys.append(height - patch_size)
+
+    if xs[-1] != width - patch_size:
+        xs.append(width - patch_size)
+
+    return [
+        (y, x)
+        for y in ys
+        for x in xs
+    ]
+
+
+def get_adjacent_pairs(coords, stride=None):
+
+    ys = sorted(set(y for y, x in coords))
+    xs = sorted(set(x for y, x in coords))
+
+    pairs = []
+
+    for i, y in enumerate(ys):
+
+        for j, x in enumerate(xs):
+
+            # 水平相邻
+            if j + 1 < len(xs):
+
+                pairs.append(
+                    ((y, x), (y, xs[j + 1]))
+                )
+
+            # 垂直相邻
+            if i + 1 < len(ys):
+
+                pairs.append(
+                    ((y, x), (ys[i + 1], x))
+                )
+
+    return pairs
+
+
+# ============================================================
+# 2. 基础卷积模块
+# ============================================================
+
+class ConvBlock(nn.Module):
+
+    def __init__(self, in_ch, out_ch, k=3):
+        super().__init__()
+
+        self.net = nn.Sequential(
+            nn.Conv2d(
+                in_ch,
+                out_ch,
+                k,
+                padding=k // 2
+            ),
+            nn.GELU()
+        )
+
+    def forward(self, x):
+
+        return self.net(x)
+
+
+# ============================================================
+# 3. PSF残差特征提取模块
+# ============================================================
+
+class PSFBlock(nn.Module):
+
+    def __init__(
+        self,
+        dim,
+        kernel_size=7,
+        dilation=1
+    ):
+        super().__init__()
+
+        padding = (
+            dilation * (kernel_size - 1) // 2
+        )
+
+        self.dwconv = nn.Conv2d(
+            dim,
+            dim,
+            kernel_size,
+            padding=padding,
+            dilation=dilation,
+            groups=dim
+        )
+
+        self.pwconv = nn.Sequential(
+            nn.Conv2d(dim, dim * 2, 1),
+            nn.GELU(),
+            nn.Conv2d(dim * 2, dim, 1)
+        )
+
+        self.gamma = nn.Parameter(
+            torch.ones(1, dim, 1, 1) * 0.1
+        )
+
+    def forward(self, x):
+
+        f = self.dwconv(x)
+        f = self.pwconv(f)
+
+        return x + self.gamma.to(f.dtype) * f
+
+
+# ============================================================
+# 4. PixelUnshuffle下采样
+# ============================================================
+
+class PSFDownsample(nn.Module):
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+
+        self.net = nn.Sequential(
+            nn.PixelUnshuffle(2),
+            nn.Conv2d(in_ch * 4, out_ch, 1),
+            nn.GELU()
+        )
+
+    def forward(self, x):
+
+        return self.net(x)
+
+
+# ============================================================
+# 5. 空间位置感知模块
+# ============================================================
+
+class PositionCondition(nn.Module):
+
+    def __init__(self, dim):
+        super().__init__()
+
+        self.position_encoder = nn.Sequential(
+            nn.Conv2d(2, 16, 1),
+            nn.GELU(),
+            nn.Conv2d(16, dim * 2, 1)
+        )
+
+    def forward(self, feat, position):
+
+        position = F.interpolate(
+            position,
+            size=feat.shape[-2:],
+            mode="bilinear",
+            align_corners=False
+        )
+
+        gamma, beta = self.position_encoder(
+            position
+        ).chunk(2, dim=1)
+
+        return (
+            feat * (1 + 0.1 * torch.tanh(gamma))
+            + 0.1 * beta
+        )
+
+
+# ============================================================
+# 6. Swin Transformer阶段
+# ============================================================
+
+class SwinStage(nn.Module):
+
+    def __init__(
+        self,
+        dim,
+        depth,
+        num_heads,
+        window_size=8
+    ):
+        super().__init__()
+
+        self.blocks = nn.Sequential(
+            *[
+                SwinTransformerBlock(
+
+                    dim=dim,
+
+                    num_heads=num_heads,
+
+                    window_size=[
+                        window_size,
+                        window_size
+                    ],
+
+                    shift_size=(
+                        [0, 0]
+                        if i % 2 == 0
+                        else [
+                            window_size // 2,
+                            window_size // 2
+                        ]
+                    ),
+
+                    mlp_ratio=4.0,
+
+                    stochastic_depth_prob=0.0
+                )
+
+                for i in range(depth)
+            ]
+        )
+
+    def forward(self, x):
+
+        # BCHW -> BHWC
+        x = x.permute(0, 2, 3, 1)
+
+        x = self.blocks(x)
+
+        # BHWC -> BCHW
+        return x.permute(
+            0, 3, 1, 2
+        ).contiguous()
+
+
+# ============================================================
+# 7. CNN + Swin Transformer混合PSF特征提取器
+# ============================================================
+
+class HybridPSFEncoder(nn.Module):
+
+    def __init__(self, in_channels=1):
+        super().__init__()
+
+        # 原图 + Y坐标 + X坐标
+        self.stem = ConvBlock(
+            in_channels + 2,
+            24
+        )
+
+        # 原始分辨率
+        self.stage1 = nn.Sequential(
+            PSFBlock(24, 7, 1),
+            PSFBlock(24, 7, 2)
+        )
+
+        # 1/2
+        self.down1 = PSFDownsample(24, 48)
+        self.pos1 = PositionCondition(48)
+
+        self.stage2 = nn.Sequential(
+            PSFBlock(48, 7, 1),
+            PSFBlock(48, 7, 2)
+        )
+
+        # 1/4
+        self.down2 = PSFDownsample(48, 96)
+        self.pos2 = PositionCondition(96)
+
+        self.stage3 = nn.Sequential(
+            PSFBlock(96, 7, 1),
+            PSFBlock(96, 7, 2),
+            PSFBlock(96, 7, 3)
+        )
+
+        # 1/8
+        self.down3 = PSFDownsample(96, 192)
+        self.pos3 = PositionCondition(192)
+
+        self.stage4 = SwinStage(
+            dim=192,
+            depth=2,
+            num_heads=6,
+            window_size=8
+        )
+
+        # 1/16
+        self.down4 = PSFDownsample(192, 384)
+        self.pos4 = PositionCondition(384)
+
+        self.stage5 = SwinStage(
+            dim=384,
+            depth=4,
+            num_heads=12,
+            window_size=8
+        )
+
+        # 1/32
+        self.down5 = PSFDownsample(384, 512)
+        self.pos5 = PositionCondition(512)
+
+        self.stage6 = SwinStage(
+            dim=512,
+            depth=4,
+            num_heads=16,
+            window_size=8
+        )
+
+    def forward(self, image, position):
+
+        x = torch.cat(
+            [image, position],
+            dim=1
+        )
+
+        f1 = self.stage1(
+            self.stem(x)
+        )
+
+        f2 = self.down1(f1)
+        f2 = self.pos1(f2, position)
+        f2 = self.stage2(f2)
+
+        f3 = self.down2(f2)
+        f3 = self.pos2(f3, position)
+        f3 = self.stage3(f3)
+
+        f4 = self.down3(f3)
+        f4 = self.pos3(f4, position)
+        f4 = self.stage4(f4)
+
+        f5 = self.down4(f4)
+        f5 = self.pos4(f5, position)
+        f5 = self.stage5(f5)
+
+        f6 = self.down5(f5)
+        f6 = self.pos5(f6, position)
+        f6 = self.stage6(f6)
+
+        return f1, f2, f3, f4, f5, f6
+
+
+# ============================================================
+# 8. DA2全局特征与PSF局部特征融合
+# ============================================================
+
+class GlobalLocalFusion(nn.Module):
+
+    def __init__(
+        self,
+        local_channels,
+        global_channels=64
+    ):
+        super().__init__()
+
+        self.global_proj = nn.Sequential(
+            nn.Conv2d(
+                global_channels,
+                local_channels,
+                1
+            ),
+            nn.GELU()
+        )
+
+        self.gate = nn.Sequential(
+            nn.Conv2d(
+                local_channels * 2,
+                local_channels,
+                1
+            ),
+            nn.Sigmoid()
+        )
+
+        self.fusion = nn.Sequential(
+            nn.Conv2d(
+                local_channels * 2,
+                local_channels,
+                1
+            ),
+
+            nn.GELU(),
+
+            PSFBlock(
+                local_channels,
+                3
+            )
+        )
+
+    def forward(self, local_feat, global_feat):
+
+        if global_feat.shape[-2:] != local_feat.shape[-2:]:
+
+            global_feat = F.interpolate(
+                global_feat,
+                size=local_feat.shape[-2:],
+                mode="bilinear",
+                align_corners=False
+            )
+
+        global_feat = self.global_proj(
+            global_feat
+        )
+
+        feat = torch.cat(
+            [local_feat, global_feat],
+            dim=1
+        )
+
+        gate = self.gate(feat)
+
+        global_feat = global_feat * gate
+
+        feat = self.fusion(
+            torch.cat(
+                [local_feat, global_feat],
+                dim=1
+            )
+        )
+
+        return local_feat + feat
+
+
+# ============================================================
+# 9. 多尺度解码模块
+# ============================================================
+
+class DecoderBlock(nn.Module):
+
+    def __init__(
+        self,
+        in_channels,
+        skip_channels,
+        out_channels
+    ):
+        super().__init__()
+
+        self.proj = nn.Conv2d(
+            in_channels,
+            out_channels,
+            1
+        )
+
+        self.fusion = nn.Sequential(
+
+            ConvBlock(
+                out_channels + skip_channels,
+                out_channels
+            ),
+
+            PSFBlock(
+                out_channels,
+                kernel_size=3
+            ),
+
+            PSFBlock(
+                out_channels,
+                kernel_size=3
+            )
+        )
+
+    def forward(self, x, skip):
+
+        x = self.proj(x)
+
+        x = F.interpolate(
+            x,
+            size=skip.shape[-2:],
+            mode="bilinear",
+            align_corners=False
+        )
+
+        x = torch.cat(
+            [x, skip],
+            dim=1
+        )
+
+        return self.fusion(x)
+
+
+# ============================================================
+# 10. 局部PSF深度预测网络
+# ============================================================
+
+class LocalPSFDepthNet(nn.Module):
+
+    def __init__(
+        self,
+        in_channels=1,
+        max_depth=10.0
+    ):
+        super().__init__()
+
+        self.max_depth = max_depth
+
+        self.encoder = HybridPSFEncoder(
+            in_channels
+        )
+
+        # 四个尺度的全局与局部特征融合
+        self.fusion3 = GlobalLocalFusion(96, 64)
+
+        self.fusion4 = GlobalLocalFusion(192, 64)
+
+        self.fusion5 = GlobalLocalFusion(384, 64)
+
+        self.fusion6 = GlobalLocalFusion(512, 64)
+
+        # 1/32 -> 1/16
+        self.decoder5 = DecoderBlock(
+            512, 384, 384
+        )
+
+        # 1/16 -> 1/8
+        self.decoder4 = DecoderBlock(
+            384, 192, 192
+        )
+
+        # 1/8 -> 1/4
+        self.decoder3 = DecoderBlock(
+            192, 96, 96
+        )
+
+        # 1/4 -> 1/2
+        self.decoder2 = DecoderBlock(
+            96, 48, 48
+        )
+
+        # 1/2 -> 1
+        self.decoder1 = DecoderBlock(
+            48, 24, 24
+        )
+
+        # 绝对深度预测头
+        self.depth_head = nn.Sequential(
+
+            nn.Conv2d(
+                24, 24, 3,
+                padding=1
+            ),
+
+            nn.GELU(),
+
+            nn.Conv2d(
+                24, 1, 3,
+                padding=1
+            )
+        )
+
+    def forward(
+        self,
+        image,
+        position,
+        global_feats
+    ):
+
+        f1, f2, f3, f4, f5, f6 = (
+            self.encoder(
+                image,
+                position
+            )
+        )
+
+        g1, g2, g3, g4 = global_feats
+
+        # 多尺度特征融合
+        f3 = self.fusion3(f3, g1)
+        f4 = self.fusion4(f4, g2)
+        f5 = self.fusion5(f5, g3)
+        f6 = self.fusion6(f6, g4)
+
+        # 多尺度解码
+        d5 = self.decoder5(f6, f5)
+
+        d4 = self.decoder4(d5, f4)
+
+        d3 = self.decoder3(d4, f3)
+
+        d2 = self.decoder2(d3, f2)
+
+        d1 = self.decoder1(d2, f1)
+
+        logits = self.depth_head(d1)
+
+        # 使用FP32计算最终绝对深度
+        depth = (
+            torch.sigmoid(logits.float())
+            * self.max_depth
+        )
+
+        # 返回深度及两个感知一致性特征
+        return depth, d4, d3
+
+
+# ============================================================
+# 11. DA2 + PSF完整网络
+# ============================================================
+
+class DA2PSFFusion(nn.Module):
+
+    def __init__(
+        self,
+        da_model,
+        max_depth=10.0,
+        in_channels=1,
+        patch_size=1024,
+        overlap=1 / 3,
+        freeze_da=True,
+        normalize_da=True,
+        use_checkpoint=True,
+
+        # mean / hann / edge
+        fusion_mode="edge",
+
+        fusion_border=128
+    ):
+        super().__init__()
+
+        assert patch_size > 0
+        assert patch_size % 32 == 0
+        assert 0 < overlap < 1
+
+        self.da = da_model
+
+        self.patch_size = patch_size
+        self.overlap = overlap
+
+        self.stride = compute_stride(
+            patch_size,
+            overlap
+        )
+
+        self.freeze_da = freeze_da
+        self.normalize_da = normalize_da
+        self.use_checkpoint = use_checkpoint
+
+        self.max_depth = max_depth
+
+        self.fusion_mode = fusion_mode
+        self.fusion_border = fusion_border
+
+        self.local_net = LocalPSFDepthNet(
+            in_channels=in_channels,
+            max_depth=max_depth
+        )
+
+        # DA2输入归一化参数
+        self.register_buffer(
+            "da_mean",
+            torch.tensor(
+                [0.485, 0.456, 0.406]
+            ).view(1, 3, 1, 1),
+            persistent=False
+        )
+
+        self.register_buffer(
+            "da_std",
+            torch.tensor(
+                [0.229, 0.224, 0.225]
+            ).view(1, 3, 1, 1),
+            persistent=False
+        )
+
+        if self.freeze_da:
+
+            self.da.requires_grad_(False)
+            self.da.eval()
+
+    # --------------------------------------------------------
+    # 固定DA2的训练状态
+    # --------------------------------------------------------
+
+    def train(self, mode=True):
+
+        super().train(mode)
+
+        if self.freeze_da:
+
+            self.da.eval()
+
+        return self
+
+    # --------------------------------------------------------
+    # DA2全局特征提取
+    # --------------------------------------------------------
+
+    def global_forward(self, image):
+
+        image_da = F.interpolate(
+            image,
+            size=(518, 518),
+            mode="bilinear",
+            align_corners=False,
+            antialias=True
+        )
+
+        if image_da.shape[1] == 1:
+
+            image_da = image_da.repeat(
+                1, 3, 1, 1
+            )
+
+        if self.normalize_da:
+
+            image_da = (
+                image_da - self.da_mean
+            ) / self.da_std
+
+        if self.freeze_da:
+
+            with torch.no_grad():
+
+                global_feats = self.da(image_da)
+
+        else:
+
+            global_feats = self.da(image_da)
+
+        # DA应返回四层DPT特征
+        if isinstance(global_feats, dict):
+
+            global_feats = [
+                global_feats["path_1"],
+                global_feats["path_2"],
+                global_feats["path_3"],
+                global_feats["path_4"]
+            ]
+
+        if not isinstance(global_feats, (list, tuple)):
+
+            raise ValueError(
+                "DA2必须返回四层DPT特征"
+            )
+
+        if len(global_feats) != 4:
+
+            raise ValueError(
+                "DA2特征数量必须为4"
+            )
+
+        return global_feats
+
+    # --------------------------------------------------------
+    # 分块：取消整图Padding
+    # --------------------------------------------------------
+
+    def prepare_tiles(self, image):
+
+        B, C, H, W = image.shape
+
+        coords = get_tile_coords(
+            H,
+            W,
+            self.patch_size,
+            self.stride
+        )
+
+        # 保留之前的四个返回值接口
+        return image, coords, H, W
+
+    # --------------------------------------------------------
+    # 生成局部块的全局位置坐标
+    # --------------------------------------------------------
+
+    def make_position(
+        self,
+        batch_size,
+        coord,
+        H,
+        W,
+        device,
+        dtype
+    ):
+
+        y, x = coord
+
+        P = self.patch_size
+
+        yy = torch.arange(
+            y,
+            y + P,
+            device=device,
+            dtype=torch.float32
+        ) / H
+
+        xx = torch.arange(
+            x,
+            x + P,
+            device=device,
+            dtype=torch.float32
+        ) / W
+
+        yy, xx = torch.meshgrid(
+            yy,
+            xx,
+            indexing="ij"
+        )
+
+        position = torch.stack(
+            [yy, xx],
+            dim=0
+        )
+
+        position = position.unsqueeze(0)
+
+        position = position.expand(
+            batch_size,
+            -1, -1, -1
+        )
+
+        return position.to(dtype)
+
+    # --------------------------------------------------------
+    # 从DA2全局特征中提取对应Patch的ROI
+    # --------------------------------------------------------
+
+    def crop_global_feature(
+        self,
+        feat,
+        coord,
+        H,
+        W,
+        output_size
+    ):
+
+        y, x = coord
+
+        P = self.patch_size
+
+        B = feat.shape[0]
+
+        out_h, out_w = output_size
+
+        # 使用像素中心进行精确坐标映射
+        yy = y + (
+            torch.arange(
+                out_h,
+                device=feat.device,
+                dtype=torch.float32
+            ) + 0.5
+        ) * P / out_h
+
+        xx = x + (
+            torch.arange(
+                out_w,
+                device=feat.device,
+                dtype=torch.float32
+            ) + 0.5
+        ) * P / out_w
+
+        yy = yy / H * 2 - 1
+
+        xx = xx / W * 2 - 1
+
+        yy, xx = torch.meshgrid(
+            yy,
+            xx,
+            indexing="ij"
+        )
+
+        grid = torch.stack(
+            [xx, yy],
+            dim=-1
+        )
+
+        grid = grid.unsqueeze(0).expand(
+            B,
+            -1, -1, -1
+        )
+
+        # FP32进行坐标采样，避免低精度坐标误差
+        out = F.grid_sample(
+            feat.float(),
+            grid,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False
+        )
+
+        return out.to(feat.dtype)
+
+    # --------------------------------------------------------
+    # 单个Patch预测
+    # --------------------------------------------------------
+
+    def patch_forward(
+        self,
+        image,
+        global_feats,
+        coord,
+        H,
+        W
+    ):
+
+        y, x = map(int, coord)
+
+        P = self.patch_size
+
+        if not (
+            0 <= y <= H - P
+            and
+            0 <= x <= W - P
+        ):
+            raise ValueError(
+                f"Patch坐标越界: {(y, x)}"
+            )
+
+        # 原始分辨率局部图像
+        patch = image[
+            :,
+            :,
+            y:y + P,
+            x:x + P
+        ]
+
+        position = self.make_position(
+            batch_size=patch.shape[0],
+            coord=(y, x),
+            H=H,
+            W=W,
+            device=patch.device,
+            dtype=patch.dtype
+        )
+
+        # 四个不同尺度的全局特征
+        scales = [4, 8, 16, 32]
+
+        local_global_feats = [
+
+            self.crop_global_feature(
+                feat=feat,
+                coord=(y, x),
+                H=H,
+                W=W,
+                output_size=(
+                    P // scale,
+                    P // scale
+                )
+            )
+
+            for feat, scale in zip(
+                global_feats,
+                scales
+            )
+        ]
+
+        if (
+            self.use_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+        ):
+
+            depth, feat8, feat4 = checkpoint(
+
+                self.local_net,
+
+                patch,
+
+                position,
+
+                tuple(local_global_feats),
+
+                use_reentrant=False
+            )
+
+        else:
+
+            depth, feat8, feat4 = self.local_net(
+
+                patch,
+
+                position,
+
+                local_global_feats
+            )
+
+        return depth, feat8, feat4
+
+    # --------------------------------------------------------
+    # 单个Pair训练
+    # --------------------------------------------------------
+
+    def forward_pair(self, image, pair=None):
+
+        if pair is None:
+
+            outputs = self.forward_pairs(
+                image,
+                pairs=None
+            )
+
+        else:
+
+            outputs = self.forward_pairs(
+                image,
+                pairs=[pair]
+            )
+
+        return outputs[0]
+
+    # --------------------------------------------------------
+    # 多个Pair联合训练
+    # --------------------------------------------------------
+
+    def forward_pairs(
+        self,
+        image,
+        pairs=None
+    ):
+
+        B, C, H, W = image.shape
+
+        # 全局特征只提取一次
+        global_feats = self.global_forward(
+            image
+        )
+
+        # 不传入Pair时，随机选择一个
+        if pairs is None:
+
+            coords = get_tile_coords(
+                H,
+                W,
+                self.patch_size,
+                self.stride
+            )
+
+            all_pairs = get_adjacent_pairs(
+                coords
+            )
+
+            if not all_pairs:
+
+                raise ValueError(
+                    "不存在可用的相邻Pair"
+                )
+
+            pairs = [
+                random.choice(all_pairs)
+            ]
+
+        if isinstance(pairs, torch.Tensor):
+
+            pairs = pairs.detach().cpu().tolist()
+
+        # 缓存已经预测过的Patch
+        # 避免同一次迭代重复预测
+        patch_cache = {}
+
+        def get_patch(coord):
+
+            coord = tuple(
+                map(int, coord)
+            )
+
+            if coord not in patch_cache:
+
+                patch_cache[coord] = (
+                    self.patch_forward(
+                        image,
+                        global_feats,
+                        coord,
+                        H,
+                        W
+                    )
+                )
+
+            return patch_cache[coord]
+
+        outputs = []
+
+        for coord1, coord2 in pairs:
+
+            coord1 = tuple(
+                map(int, coord1)
+            )
+
+            coord2 = tuple(
+                map(int, coord2)
+            )
+
+            depth1, feat1_8, feat1_4 = (
+                get_patch(coord1)
+            )
+
+            depth2, feat2_8, feat2_4 = (
+                get_patch(coord2)
+            )
+
+            outputs.append({
+
+                "depth1": depth1,
+                "depth2": depth2,
+
+                "feat1_8": feat1_8,
+                "feat2_8": feat2_8,
+
+                "feat1_4": feat1_4,
+                "feat2_4": feat2_4,
+
+                "coord1": coord1,
+                "coord2": coord2,
+
+                "image_shape": (H, W)
+            })
+
+        return outputs
+
+    # --------------------------------------------------------
+    # 生成融合权重
+    # --------------------------------------------------------
+
+    def get_fusion_weight(self, device):
+
+        P = self.patch_size
+
+        # 方案1：等权平均
+        if self.fusion_mode == "mean":
+
+            weight = torch.ones(
+                P, P,
+                device=device,
+                dtype=torch.float32
+            )
+
+        # 方案2：完整Hann窗
+        elif self.fusion_mode == "hann":
+
+            win = torch.hann_window(
+                P,
+                periodic=False,
+                device=device,
+                dtype=torch.float32
+            ).clamp_min(0.05)
+
+            weight = (
+                win[:, None] * win[None, :]
+            )
+
+        # 方案3：仅边缘渐变
+        elif self.fusion_mode == "edge":
+
+            border = max(
+                1,
+                min(
+                    self.fusion_border,
+                    P // 2
+                )
+            )
+
+            win = torch.ones(
+                P,
+                device=device,
+                dtype=torch.float32
+            )
+
+            ramp = 0.5 - 0.5 * torch.cos(
+
+                torch.linspace(
+                    0,
+                    torch.pi,
+                    border,
+                    device=device,
+                    dtype=torch.float32
+                )
+            )
+
+            win[:border] = ramp
+
+            win[-border:] = ramp.flip(0)
+
+            weight = (
+                win[:, None] * win[None, :]
+            )
+
+            weight = weight.clamp_min(0.0025)
+
+        else:
+
+            raise ValueError(
+                f"未知融合方式: {self.fusion_mode}"
+            )
+
+        return weight.view(
+            1, 1, P, P
+        )
+
+    # --------------------------------------------------------
+    # 整图推理
+    # 支持最后一个Patch向内移动，不使用F.fold
+    # --------------------------------------------------------
+
+    def forward(self, image):
+
+        B, C, H, W = image.shape
+
+        P = self.patch_size
+
+        # DA2全局特征只提取一次
+        global_feats = self.global_forward(
+            image
+        )
+
+        # 生成不需要Padding的坐标
+        image, coords, _, _ = (
+            self.prepare_tiles(image)
+        )
+
+        # 融合权重
+        weight = self.get_fusion_weight(
+            image.device
+        )
+
+        depth_sum = torch.zeros(
+            B, 1, H, W,
+            device=image.device,
+            dtype=torch.float32
+        )
+
+        weight_sum = torch.zeros(
+            1, 1, H, W,
+            device=image.device,
+            dtype=torch.float32
+        )
+
+        # 按照真实位置逐块累加
+        for y, x in coords:
+
+            depth, _, _ = self.patch_forward(
+
+                image,
+
+                global_feats,
+
+                (y, x),
+
+                H,
+                W
+            )
+
+            depth_sum[
+                :,
+                :,
+                y:y + P,
+                x:x + P
+            ] += depth.float() * weight
+
+            weight_sum[
+                :,
+                :,
+                y:y + P,
+                x:x + P
+            ] += weight
+
+        # 归一化融合
+        depth = depth_sum / (
+            weight_sum.clamp_min(1e-6)
+        )
+
+        return depth
