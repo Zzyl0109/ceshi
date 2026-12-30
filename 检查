@@ -1,0 +1,55 @@
+with torch.no_grad():
+
+    for i in [1, 2]:
+
+        pred = outputs[0][f"depth{i}"].float()
+
+        y, x = outputs[0][f"coord{i}"]
+
+        h, w = pred.shape[-2:]
+
+        gt = depths[:, :, y:y+h, x:x+w].float()
+
+        mask = (
+            torch.isfinite(gt)
+            & (gt >= 0.5)
+            & (gt <= 9.0)
+        )
+
+        if not mask.any():
+            continue
+
+        p = pred[mask]
+        g = gt[mask]
+
+        print(f"\n========== Patch {i} ==========")
+
+        print("预测均值:", p.mean().item())
+        print("真实均值:", g.mean().item())
+
+        print("预测中位数:", p.median().item())
+        print("真实中位数:", g.median().item())
+
+        print("预测标准差:", p.std(unbiased=False).item())
+        print("真实标准差:", g.std(unbiased=False).item())
+
+        print("预测最小值:", p.min().item())
+        print("预测最大值:", p.max().item())
+
+        print("真实最小值:", g.min().item())
+        print("真实最大值:", g.max().item())
+
+        print("模型L1:", (p - g).abs().mean().item())
+
+        print(
+            "中位数基准L1:",
+            (g - g.median()).abs().mean().item()
+        )
+
+        print(
+            "标准差比例:",
+            (
+                p.std(unbiased=False) /
+                g.std(unbiased=False).clamp_min(1e-6)
+            ).item()
+        )
