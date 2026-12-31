@@ -1,0 +1,2914 @@
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from torch.utils.checkpoint import checkpoint
+from torchvision.ops import roi_align
+from torchvision.models.swin_transformer import SwinTransformerBlock
+
+
+# ============================================================
+# DA2PSFFusion V2
+#
+# 输入图像：[B, 1, 3672, 5496]
+# 输出深度：[B, 1, 3672, 5496]
+#
+# 1. 多尺度PSF物理特征提取
+# 2. CNN + Swin Transformer混合编码器
+# 3. 全局绝对位置编码
+# 4. DA2多尺度全局特征提取
+# 5. ROIAlign空间尺度对齐
+# 6. 无Sigmoid门控的全局局部特征融合
+# 7. DPT式多尺度解码器
+# 8. 可选局部绝对深度辅助监督
+# 9. 支持任意多个非相邻Patch训练
+# 10. 支持整图无Padding分块推理
+# 11. 支持混合精度训练及梯度检查点
+#
+# DA需要返回四个DPT中间特征：
+# path_1: [B, 64, 296, 296]
+# path_2: [B, 64, 148, 148]
+# path_3: [B, 64,  74,  74]
+# path_4: [B, 64,  37,  37]
+#
+# 注意：以下代码已进行Python语法检查，
+# 尚未在实际PyTorch/CUDA环境完成前向和反向测试。
+# ============================================================
+
+
+# ============================================================
+# 1. 工具函数
+# ============================================================
+
+def resize_feature(x, size):
+
+    if x.shape[-2:] == tuple(size):
+        return x
+
+    return F.interpolate(
+        x,
+        size=size,
+        mode="bilinear",
+        align_corners=False
+    )
+
+
+def run_checkpoint(module, *args, enabled=False):
+
+    if (
+        enabled
+        and module.training
+        and torch.is_grad_enabled()
+    ):
+        return checkpoint(
+            module,
+            *args,
+            use_reentrant=False
+        )
+
+    return module(*args)
+
+
+def compute_stride(patch_size, overlap):
+
+    if patch_size < 32 or patch_size % 32 != 0:
+        raise ValueError("patch_size必须是32的整数倍")
+
+    if not 0 <= overlap < 1:
+        raise ValueError("overlap必须在[0,1)内")
+
+    stride = max(
+        32,
+        round(patch_size * (1 - overlap) / 32) * 32
+    )
+
+    return min(stride, patch_size)
+
+
+def get_tile_coords(height, width, patch_size, stride):
+
+    if height < patch_size or width < patch_size:
+        raise ValueError("图像尺寸不能小于patch_size")
+
+    if not 0 < stride <= patch_size:
+        raise ValueError("stride设置错误")
+
+    ys = list(
+        range(0, height - patch_size + 1, stride)
+    )
+
+    xs = list(
+        range(0, width - patch_size + 1, stride)
+    )
+
+    # 最后一行、最后一列向内裁剪
+    # 不进行图像Padding
+
+    if ys[-1] != height - patch_size:
+        ys.append(height - patch_size)
+
+    if xs[-1] != width - patch_size:
+        xs.append(width - patch_size)
+
+    return [(y, x) for y in ys for x in xs]
+
+
+def make_position(patch, y, x, H, W):
+
+    B, _, h, w = patch.shape
+
+    device = patch.device
+
+    # 原始整图坐标，归一化到[-1,1]
+    # 使用像素中心坐标
+
+    ys = (
+        2.0 * (
+            torch.arange(
+                h,
+                device=device,
+                dtype=torch.float32
+            ) + y + 0.5
+        ) / H - 1.0
+    )
+
+    xs = (
+        2.0 * (
+            torch.arange(
+                w,
+                device=device,
+                dtype=torch.float32
+            ) + x + 0.5
+        ) / W - 1.0
+    )
+
+    yy, xx = torch.meshgrid(
+        ys,
+        xs,
+        indexing="ij"
+    )
+
+    position = torch.stack(
+        [yy, xx],
+        dim=0
+    )
+
+    position = position.unsqueeze(0).expand(
+        B, -1, -1, -1
+    )
+
+    return position
+
+
+# ============================================================
+# 2. 基础卷积模块
+# ============================================================
+
+class ConvBlock(nn.Module):
+
+    def __init__(
+        self,
+        in_ch,
+        out_ch,
+        kernel_size=3
+    ):
+        super().__init__()
+
+        self.net = nn.Sequential(
+            nn.Conv2d(
+                in_ch,
+                out_ch,
+                kernel_size,
+                padding=kernel_size // 2
+            ),
+            nn.GELU()
+        )
+
+    def forward(self, x):
+
+        return self.net(x)
+
+
+# ============================================================
+# 3. 多尺度PSF物理特征提取模块
+#
+# 四个并行分支：
+#
+# 3×3  dilation=1  有效卷积核3×3
+# 7×7  dilation=1  有效卷积核7×7
+# 7×7  dilation=2  有效卷积核13×13
+# 7×7  dilation=4  有效卷积核25×25
+#
+# 通道拆分降低高分辨率特征提取的显存和计算量
+# ============================================================
+
+class MultiScalePSFBlock(nn.Module):
+
+    def __init__(
+        self,
+        dim,
+        expansion=2
+    ):
+        super().__init__()
+
+        if dim % 4 != 0:
+            raise ValueError("dim必须是4的整数倍")
+
+        c = dim // 4
+
+        self.branch1 = nn.Conv2d(
+            c, c,
+            kernel_size=3,
+            padding=1,
+            dilation=1,
+            groups=c
+        )
+
+        self.branch2 = nn.Conv2d(
+            c, c,
+            kernel_size=7,
+            padding=3,
+            dilation=1,
+            groups=c
+        )
+
+        self.branch3 = nn.Conv2d(
+            c, c,
+            kernel_size=7,
+            padding=6,
+            dilation=2,
+            groups=c
+        )
+
+        self.branch4 = nn.Conv2d(
+            c, c,
+            kernel_size=7,
+            padding=12,
+            dilation=4,
+            groups=c
+        )
+
+        # 多尺度通道特征交互
+
+        self.channel_mixing = nn.Sequential(
+            nn.Conv2d(
+                dim,
+                dim * expansion,
+                kernel_size=1
+            ),
+            nn.GELU(),
+            nn.Conv2d(
+                dim * expansion,
+                dim,
+                kernel_size=1
+            )
+        )
+
+        self.gamma = nn.Parameter(
+            torch.ones(1, dim, 1, 1) * 0.1
+        )
+
+    def forward(self, x):
+
+        x1, x2, x3, x4 = x.chunk(4, dim=1)
+
+        f1 = self.branch1(x1)
+        f2 = self.branch2(x2)
+        f3 = self.branch3(x3)
+        f4 = self.branch4(x4)
+
+        feat = torch.cat(
+            [f1, f2, f3, f4],
+            dim=1
+        )
+
+        feat = self.channel_mixing(feat)
+
+        # PSF编码器内部残差
+        # 与DA全局特征融合无关
+
+        return x + self.gamma.to(feat.dtype) * feat
+
+
+# ============================================================
+# 4. PixelUnshuffle下采样
+# ============================================================
+
+class PSFDownsample(nn.Module):
+
+    def __init__(self, in_ch, out_ch):
+
+        super().__init__()
+
+        self.net = nn.Sequential(
+            nn.PixelUnshuffle(2),
+
+            nn.Conv2d(
+                in_ch * 4,
+                out_ch,
+                kernel_size=1
+            ),
+
+            nn.GELU()
+        )
+
+    def forward(self, x):
+
+        return self.net(x)
+
+
+# ============================================================
+# 5. 空间位置感知模块
+#
+# 根据全局视场坐标调整PSF特征
+# ============================================================
+
+class PositionCondition(nn.Module):
+
+    def __init__(self, dim):
+
+        super().__init__()
+
+        self.position_encoder = nn.Sequential(
+            nn.Conv2d(2, 32, 1),
+
+            nn.GELU(),
+
+            nn.Conv2d(32, dim * 2, 1)
+        )
+
+        # 初始化时位置调制为恒等映射
+
+        nn.init.zeros_(
+            self.position_encoder[-1].weight
+        )
+
+        nn.init.zeros_(
+            self.position_encoder[-1].bias
+        )
+
+    def forward(self, feat, position):
+
+        position = resize_feature(
+            position,
+            feat.shape[-2:]
+        )
+
+        gamma, beta = self.position_encoder(
+            position
+        ).chunk(2, dim=1)
+
+        return (
+            feat * (1.0 + 0.1 * torch.tanh(gamma))
+            + 0.1 * beta
+        )
+
+
+# ============================================================
+# 6. Swin Transformer阶段
+# ============================================================
+
+class SwinStage(nn.Module):
+
+    def __init__(
+        self,
+        dim,
+        depth,
+        num_heads,
+        window_size=8
+    ):
+        super().__init__()
+
+        if dim % num_heads != 0:
+            raise ValueError(
+                "dim必须能够被num_heads整除"
+            )
+
+        self.blocks = nn.Sequential(
+            *[
+                SwinTransformerBlock(
+
+                    dim=dim,
+
+                    num_heads=num_heads,
+
+                    window_size=[
+                        window_size,
+                        window_size
+                    ],
+
+                    shift_size=(
+                        [0, 0]
+                        if i % 2 == 0
+                        else [
+                            window_size // 2,
+                            window_size // 2
+                        ]
+                    ),
+
+                    mlp_ratio=3.0,
+
+                    stochastic_depth_prob=0.0
+                )
+
+                for i in range(depth)
+            ]
+        )
+
+    def forward(self, x):
+
+        # BCHW -> BHWC
+
+        x = x.permute(0, 2, 3, 1)
+
+        x = self.blocks(x)
+
+        # BHWC -> BCHW
+
+        return x.permute(
+            0, 3, 1, 2
+        ).contiguous()
+
+
+# ============================================================
+# 7. CNN + Swin混合多尺度PSF编码器
+#
+# patch_size = 1024时
+#
+# f1: [B,  32, 1024, 1024]
+# f2: [B,  64,  512,  512]
+# f3: [B, 128,  256,  256]
+# f4: [B, 192,  128,  128]
+# f5: [B, 256,   64,   64]
+# f6: [B, 384,   32,   32]
+# ============================================================
+
+class HybridPSFEncoder(nn.Module):
+
+    def __init__(
+        self,
+        in_channels=1,
+
+        channels=(32, 64, 128, 192, 256, 384),
+
+        cnn_depths=(4, 4, 6),
+
+        swin_depths=(4, 4, 4),
+
+        swin_heads=(6, 8, 12),
+
+        window_size=8,
+
+        use_checkpoint=True
+    ):
+        super().__init__()
+
+        self.use_checkpoint = use_checkpoint
+
+        c1, c2, c3, c4, c5, c6 = channels
+
+        # ----------------------------------------------------
+        # Stem：原始图像 + Y坐标 + X坐标
+        # ----------------------------------------------------
+
+        self.stem = ConvBlock(
+            in_channels + 2,
+            c1,
+            kernel_size=3
+        )
+
+        # ----------------------------------------------------
+        # Stage 1：原始分辨率
+        # ----------------------------------------------------
+
+        self.stage1 = nn.Sequential(
+            *[
+                MultiScalePSFBlock(c1)
+                for _ in range(cnn_depths[0])
+            ]
+        )
+
+        # ----------------------------------------------------
+        # Stage 2：1/2
+        # ----------------------------------------------------
+
+        self.down1 = PSFDownsample(c1, c2)
+
+        self.pos1 = PositionCondition(c2)
+
+        self.stage2 = nn.Sequential(
+            *[
+                MultiScalePSFBlock(c2)
+                for _ in range(cnn_depths[1])
+            ]
+        )
+
+        # ----------------------------------------------------
+        # Stage 3：1/4
+        # ----------------------------------------------------
+
+        self.down2 = PSFDownsample(c2, c3)
+
+        self.pos2 = PositionCondition(c3)
+
+        self.stage3 = nn.Sequential(
+            *[
+                MultiScalePSFBlock(c3)
+                for _ in range(cnn_depths[2])
+            ]
+        )
+
+        # ----------------------------------------------------
+        # Stage 4：1/8
+        # ----------------------------------------------------
+
+        self.down3 = PSFDownsample(c3, c4)
+
+        self.pos3 = PositionCondition(c4)
+
+        self.stage4 = nn.Sequential(
+
+            MultiScalePSFBlock(c4),
+
+            SwinStage(
+                dim=c4,
+                depth=swin_depths[0],
+                num_heads=swin_heads[0],
+                window_size=window_size
+            )
+        )
+
+        # ----------------------------------------------------
+        # Stage 5：1/16
+        # ----------------------------------------------------
+
+        self.down4 = PSFDownsample(c4, c5)
+
+        self.pos4 = PositionCondition(c5)
+
+        self.stage5 = nn.Sequential(
+
+            MultiScalePSFBlock(c5),
+
+            SwinStage(
+                dim=c5,
+                depth=swin_depths[1],
+                num_heads=swin_heads[1],
+                window_size=window_size
+            )
+        )
+
+        # ----------------------------------------------------
+        # Stage 6：1/32
+        # ----------------------------------------------------
+
+        self.down5 = PSFDownsample(c5, c6)
+
+        self.pos5 = PositionCondition(c6)
+
+        self.stage6 = nn.Sequential(
+
+            MultiScalePSFBlock(c6),
+
+            SwinStage(
+                dim=c6,
+                depth=swin_depths[2],
+                num_heads=swin_heads[2],
+                window_size=window_size
+            )
+        )
+
+    def forward(self, patch, position):
+
+        x = torch.cat(
+            [patch, position.to(patch.dtype)],
+            dim=1
+        )
+
+        x = self.stem(x)
+
+        f1 = run_checkpoint(
+            self.stage1,
+            x,
+            enabled=self.use_checkpoint
+        )
+
+        x = self.down1(f1)
+
+        x = self.pos1(x, position)
+
+        f2 = run_checkpoint(
+            self.stage2,
+            x,
+            enabled=self.use_checkpoint
+        )
+
+        x = self.down2(f2)
+
+        x = self.pos2(x, position)
+
+        f3 = run_checkpoint(
+            self.stage3,
+            x,
+            enabled=self.use_checkpoint
+        )
+
+        x = self.down3(f3)
+
+        x = self.pos3(x, position)
+
+        f4 = run_checkpoint(
+            self.stage4,
+            x,
+            enabled=self.use_checkpoint
+        )
+
+        x = self.down4(f4)
+
+        x = self.pos4(x, position)
+
+        f5 = run_checkpoint(
+            self.stage5,
+            x,
+            enabled=self.use_checkpoint
+        )
+
+        x = self.down5(f5)
+
+        x = self.pos5(x, position)
+
+        f6 = run_checkpoint(
+            self.stage6,
+            x,
+            enabled=self.use_checkpoint
+        )
+
+        return f1, f2, f3, f4, f5, f6
+
+
+# ============================================================
+# 8. DA全局特征ROIAlign空间尺度对齐
+#
+# 支持两种方式：
+# roi_align
+# grid_sample
+#
+# 原图H和W分别映射，适用于非正方形原图
+# ============================================================
+
+def align_global_roi(
+    feature,
+    coord,
+    image_shape,
+    patch_size,
+    out_size,
+    method="roi_align",
+    sampling_ratio=2
+):
+
+    B, C, gh, gw = feature.shape
+
+    H, W = image_shape
+
+    y, x = coord
+
+    P = patch_size
+
+    oh, ow = out_size
+
+    device = feature.device
+
+    # ROI坐标和插值采用FP32
+    # 不切断DA梯度
+
+    with torch.autocast(
+        device_type=device.type,
+        enabled=False
+    ):
+
+        feat = feature.float()
+
+        if method == "roi_align":
+
+            # 原始图像坐标映射到当前DA特征图坐标
+
+            x1 = x * gw / W
+            y1 = y * gh / H
+
+            x2 = (x + P) * gw / W
+            y2 = (y + P) * gh / H
+
+            box = torch.tensor(
+                [x1, y1, x2, y2],
+                device=device,
+                dtype=torch.float32
+            )
+
+            box = box.unsqueeze(0).expand(B, -1)
+
+            batch_idx = torch.arange(
+                B,
+                device=device,
+                dtype=torch.float32
+            ).unsqueeze(1)
+
+            boxes = torch.cat(
+                [batch_idx, box],
+                dim=1
+            )
+
+            aligned = roi_align(
+
+                input=feat,
+
+                boxes=boxes,
+
+                output_size=(oh, ow),
+
+                spatial_scale=1.0,
+
+                sampling_ratio=sampling_ratio,
+
+                aligned=True
+            )
+
+        elif method == "grid_sample":
+
+            ys = (
+                2.0 * (
+                    y + (
+                        torch.arange(
+                            oh,
+                            device=device,
+                            dtype=torch.float32
+                        ) + 0.5
+                    ) * P / oh
+                ) / H - 1.0
+            )
+
+            xs = (
+                2.0 * (
+                    x + (
+                        torch.arange(
+                            ow,
+                            device=device,
+                            dtype=torch.float32
+                        ) + 0.5
+                    ) * P / ow
+                ) / W - 1.0
+            )
+
+            yy, xx = torch.meshgrid(
+                ys,
+                xs,
+                indexing="ij"
+            )
+
+            grid = torch.stack(
+                [xx, yy],
+                dim=-1
+            )
+
+            grid = grid.unsqueeze(0).expand(
+                B, -1, -1, -1
+            )
+
+            aligned = F.grid_sample(
+                feat,
+                grid,
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=False
+            )
+
+        else:
+
+            raise ValueError(
+                "method必须为roi_align或grid_sample"
+            )
+
+    return aligned.to(feature.dtype)
+
+
+# ============================================================
+# 9. 全局局部特征融合
+#
+# PSF特征 -> 1×1 Conv ──┐
+#                       ├─ Concat -> Conv -> PSFBlock
+# DA特征  -> 1×1 Conv ──┘
+#
+# 不使用Sigmoid门控
+# 不使用局部特征外部残差
+# 保留特征提取模块内部的残差
+# ============================================================
+
+class GlobalLocalFusion(nn.Module):
+
+    def __init__(
+        self,
+        local_dim,
+        global_dim=64
+    ):
+        super().__init__()
+
+        self.local_proj = nn.Conv2d(
+            local_dim,
+            local_dim,
+            kernel_size=1
+        )
+
+        self.global_proj = nn.Conv2d(
+            global_dim,
+            local_dim,
+            kernel_size=1
+        )
+
+        self.fusion = nn.Sequential(
+
+            nn.Conv2d(
+                local_dim * 2,
+                local_dim,
+                kernel_size=1
+            ),
+
+            nn.GELU(),
+
+            MultiScalePSFBlock(local_dim),
+
+            MultiScalePSFBlock(local_dim)
+        )
+
+    def forward(
+        self,
+        local_feat,
+        global_feat
+    ):
+
+        local_feat = self.local_proj(
+            local_feat
+        )
+
+        global_feat = self.global_proj(
+            global_feat
+        )
+
+        feat = torch.cat(
+            [local_feat, global_feat],
+            dim=1
+        )
+
+        feat = self.fusion(feat)
+
+        return feat
+
+
+# ============================================================
+# 10. DPT式残差卷积细化模块
+#
+# 使用深度可分离卷积降低高分辨率解码的计算量
+# ============================================================
+
+class RefineUnit(nn.Module):
+
+    def __init__(
+        self,
+        dim,
+        expansion=2
+    ):
+        super().__init__()
+
+        self.net = nn.Sequential(
+
+            nn.Conv2d(
+                dim,
+                dim,
+                kernel_size=3,
+                padding=1,
+                groups=dim
+            ),
+
+            nn.Conv2d(
+                dim,
+                dim * expansion,
+                kernel_size=1
+            ),
+
+            nn.GELU(),
+
+            nn.Conv2d(
+                dim * expansion,
+                dim,
+                kernel_size=1
+            )
+        )
+
+        self.gamma = nn.Parameter(
+            torch.ones(1, dim, 1, 1) * 0.1
+        )
+
+    def forward(self, x):
+
+        feat = self.net(x)
+
+        return x + self.gamma.to(feat.dtype) * feat
+
+
+# ============================================================
+# 11. DPT式多尺度特征融合解码单元
+#
+# 深层特征 -> 通道投影 -> Refine -> 上采样 ─┐
+#                                         ├─ Concat
+# 跳跃特征 -> 通道投影 -> Refine ──────────┘
+#                                            ↓
+#                                    多级残差细化
+# ============================================================
+
+class DPTRefineBlock(nn.Module):
+
+    def __init__(
+        self,
+        top_ch,
+        skip_ch,
+        out_ch,
+        depth=2
+    ):
+        super().__init__()
+
+        self.top_proj = nn.Sequential(
+
+            nn.Conv2d(
+                top_ch,
+                out_ch,
+                kernel_size=1
+            ),
+
+            RefineUnit(out_ch)
+        )
+
+        self.skip_proj = nn.Sequential(
+
+            nn.Conv2d(
+                skip_ch,
+                out_ch,
+                kernel_size=1
+            ),
+
+            RefineUnit(out_ch)
+        )
+
+        self.merge = nn.Sequential(
+
+            nn.Conv2d(
+                out_ch * 2,
+                out_ch,
+                kernel_size=1
+            ),
+
+            nn.GELU(),
+
+            *[
+                RefineUnit(out_ch)
+                for _ in range(depth)
+            ]
+        )
+
+    def forward(self, top, skip):
+
+        # 先进行通道压缩，再上采样
+
+        top = self.top_proj(top)
+
+        top = resize_feature(
+            top,
+            skip.shape[-2:]
+        )
+
+        skip = self.skip_proj(skip)
+
+        feat = torch.cat(
+            [top, skip],
+            dim=1
+        )
+
+        return self.merge(feat)
+
+
+# ============================================================
+# 12. DPT式多尺度融合解码器
+#
+# 一级融合：逐层自顶向下解码
+#
+# f6 -> d6
+# d6 + f5 -> d5
+# d5 + f4 -> d4
+# d4 + f3 -> d3
+# d3 + f2 -> d2
+# d2 + f1 -> d1
+#
+# 二级融合：
+# 将d1、d2、d3、d4再次进行多尺度聚合
+# ============================================================
+
+class DPTMultiScaleDecoder(nn.Module):
+
+    def __init__(
+        self,
+
+        channels=(32, 64, 128, 192, 256, 384),
+
+        widths=(32, 48, 80, 128, 192, 256),
+
+        refine_depths=(2, 2, 3, 3, 3),
+
+        detail_ch=8,
+
+        use_checkpoint=True
+    ):
+        super().__init__()
+
+        self.use_checkpoint = use_checkpoint
+
+        c1, c2, c3, c4, c5, c6 = channels
+
+        w1, w2, w3, w4, w5, w6 = widths
+
+        # ----------------------------------------------------
+        # 最深层特征细化
+        # ----------------------------------------------------
+
+        self.deep = nn.Sequential(
+
+            nn.Conv2d(c6, w6, 1),
+
+            nn.GELU(),
+
+            RefineUnit(w6),
+
+            RefineUnit(w6)
+        )
+
+        # ----------------------------------------------------
+        # 1/32 -> 1/16
+        # ----------------------------------------------------
+
+        self.decoder5 = DPTRefineBlock(
+            top_ch=w6,
+            skip_ch=c5,
+            out_ch=w5,
+            depth=refine_depths[4]
+        )
+
+        # ----------------------------------------------------
+        # 1/16 -> 1/8
+        # ----------------------------------------------------
+
+        self.decoder4 = DPTRefineBlock(
+            top_ch=w5,
+            skip_ch=c4,
+            out_ch=w4,
+            depth=refine_depths[3]
+        )
+
+        # ----------------------------------------------------
+        # 1/8 -> 1/4
+        # ----------------------------------------------------
+
+        self.decoder3 = DPTRefineBlock(
+            top_ch=w4,
+            skip_ch=c3,
+            out_ch=w3,
+            depth=refine_depths[2]
+        )
+
+        # ----------------------------------------------------
+        # 1/4 -> 1/2
+        # ----------------------------------------------------
+
+        self.decoder2 = DPTRefineBlock(
+            top_ch=w3,
+            skip_ch=c2,
+            out_ch=w2,
+            depth=refine_depths[1]
+        )
+
+        # ----------------------------------------------------
+        # 1/2 -> 原始分辨率
+        # ----------------------------------------------------
+
+        self.decoder1 = DPTRefineBlock(
+            top_ch=w2,
+            skip_ch=c1,
+            out_ch=w1,
+            depth=refine_depths[0]
+        )
+
+        # ----------------------------------------------------
+        # 二次多尺度特征聚合
+        # ----------------------------------------------------
+
+        self.detail2 = nn.Conv2d(
+            w2, detail_ch, 1
+        )
+
+        self.detail3 = nn.Conv2d(
+            w3, detail_ch, 1
+        )
+
+        self.detail4 = nn.Conv2d(
+            w4, detail_ch, 1
+        )
+
+        self.detail_fuse = nn.Sequential(
+
+            nn.Conv2d(
+                w1 + detail_ch * 3,
+                w1,
+                kernel_size=1
+            ),
+
+            nn.GELU(),
+
+            RefineUnit(w1),
+
+            RefineUnit(w1)
+        )
+
+        self.out_channels = w1
+
+    def detail_forward(
+        self,
+        d1,
+        d2,
+        d3,
+        d4
+    ):
+
+        size = d1.shape[-2:]
+
+        detail2 = resize_feature(
+            self.detail2(d2),
+            size
+        )
+
+        detail3 = resize_feature(
+            self.detail3(d3),
+            size
+        )
+
+        detail4 = resize_feature(
+            self.detail4(d4),
+            size
+        )
+
+        feat = torch.cat(
+            [
+                d1,
+                detail2,
+                detail3,
+                detail4
+            ],
+            dim=1
+        )
+
+        return self.detail_fuse(feat)
+
+    def forward(self, features):
+
+        f1, f2, f3, f4, f5, f6 = features
+
+        d6 = run_checkpoint(
+            self.deep,
+            f6,
+            enabled=self.use_checkpoint
+        )
+
+        d5 = run_checkpoint(
+            self.decoder5,
+            d6,
+            f5,
+            enabled=self.use_checkpoint
+        )
+
+        d4 = run_checkpoint(
+            self.decoder4,
+            d5,
+            f4,
+            enabled=self.use_checkpoint
+        )
+
+        d3 = run_checkpoint(
+            self.decoder3,
+            d4,
+            f3,
+            enabled=self.use_checkpoint
+        )
+
+        d2 = run_checkpoint(
+            self.decoder2,
+            d3,
+            f2,
+            enabled=self.use_checkpoint
+        )
+
+        d1 = run_checkpoint(
+            self.decoder1,
+            d2,
+            f1,
+            enabled=self.use_checkpoint
+        )
+
+        # 再次融合不同尺度解码特征
+
+        if (
+            self.use_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+        ):
+
+            out = checkpoint(
+                self.detail_forward,
+
+                d1,
+                d2,
+                d3,
+                d4,
+
+                use_reentrant=False
+            )
+
+        else:
+
+            out = self.detail_forward(
+                d1, d2, d3, d4
+            )
+
+        return out
+
+
+# ============================================================
+# 13. 绝对深度预测头
+#
+# output_mode="sigmoid"
+# 输出范围：(0,max_depth)
+#
+# output_mode="softplus"
+# 输出范围：(0,+∞)
+#
+# 最终深度激活采用FP32
+# ============================================================
+
+class MetricDepthHead(nn.Module):
+
+    def __init__(
+        self,
+        dim,
+        max_depth=10.0,
+        output_mode="sigmoid",
+        init_depth=4.0
+    ):
+        super().__init__()
+
+        if output_mode not in [
+            "sigmoid",
+            "softplus"
+        ]:
+            raise ValueError(
+                "output_mode必须为sigmoid或softplus"
+            )
+
+        if init_depth <= 0:
+            raise ValueError("init_depth必须大于0")
+
+        if (
+            output_mode == "sigmoid"
+            and init_depth >= max_depth
+        ):
+            raise ValueError(
+                "sigmoid模式下init_depth必须小于max_depth"
+            )
+
+        self.max_depth = float(max_depth)
+
+        self.output_mode = output_mode
+
+        self.pre = nn.Sequential(
+
+            nn.Conv2d(
+                dim,
+                dim,
+                kernel_size=3,
+                padding=1,
+                groups=dim
+            ),
+
+            nn.Conv2d(
+                dim,
+                dim,
+                kernel_size=1
+            ),
+
+            nn.GELU()
+        )
+
+        self.out = nn.Conv2d(
+            dim,
+            1,
+            kernel_size=1
+        )
+
+        # 初始化预测深度接近init_depth
+        # 使用非零小权重，保证初始梯度可以传递
+
+        nn.init.normal_(
+            self.out.weight,
+            mean=0.0,
+            std=0.001
+        )
+
+        if output_mode == "sigmoid":
+
+            ratio = init_depth / max_depth
+
+            bias = math.log(
+                ratio / (1.0 - ratio)
+            )
+
+        else:
+
+            bias = (
+                init_depth
+                + math.log(-math.expm1(-init_depth))
+            )
+
+        nn.init.constant_(
+            self.out.bias,
+            bias
+        )
+
+    def forward(self, feature, out_size=None):
+
+        logits = self.out(
+            self.pre(feature)
+        ).float()
+
+        if out_size is not None:
+
+            logits = resize_feature(
+                logits,
+                out_size
+            )
+
+        if self.output_mode == "sigmoid":
+
+            depth = (
+                torch.sigmoid(logits)
+                * self.max_depth
+            )
+
+        else:
+
+            depth = F.softplus(logits)
+
+        return depth
+
+
+# ============================================================
+# 14. 可选PSF局部绝对深度辅助预测网络
+#
+# 只使用未融合DA的PSF特征
+#
+# f6 -> f5 -> f4 -> f3
+#
+# 在1/4分辨率进行辅助深度估计
+# 最后恢复到Patch原始尺寸，便于计算监督损失
+#
+# 不引入DA特征
+# ============================================================
+
+class LocalAuxDepth(nn.Module):
+
+    def __init__(
+        self,
+
+        channels=(32, 64, 128, 192, 256, 384),
+
+        max_depth=10.0,
+
+        output_mode="sigmoid",
+
+        init_depth=4.0,
+
+        use_checkpoint=True
+    ):
+        super().__init__()
+
+        self.use_checkpoint = use_checkpoint
+
+        c1, c2, c3, c4, c5, c6 = channels
+
+        self.deep = nn.Sequential(
+
+            nn.Conv2d(c6, 128, 1),
+
+            nn.GELU(),
+
+            RefineUnit(128)
+        )
+
+        self.decoder5 = DPTRefineBlock(
+            top_ch=128,
+            skip_ch=c5,
+            out_ch=96,
+            depth=1
+        )
+
+        self.decoder4 = DPTRefineBlock(
+            top_ch=96,
+            skip_ch=c4,
+            out_ch=64,
+            depth=1
+        )
+
+        self.decoder3 = DPTRefineBlock(
+            top_ch=64,
+            skip_ch=c3,
+            out_ch=48,
+            depth=1
+        )
+
+        self.depth_head = MetricDepthHead(
+            dim=48,
+            max_depth=max_depth,
+            output_mode=output_mode,
+            init_depth=init_depth
+        )
+
+    def forward(
+        self,
+        features,
+        out_size
+    ):
+
+        _, _, f3, f4, f5, f6 = features
+
+        a6 = run_checkpoint(
+            self.deep,
+            f6,
+            enabled=self.use_checkpoint
+        )
+
+        a5 = run_checkpoint(
+            self.decoder5,
+            a6,
+            f5,
+            enabled=self.use_checkpoint
+        )
+
+        a4 = run_checkpoint(
+            self.decoder4,
+            a5,
+            f4,
+            enabled=self.use_checkpoint
+        )
+
+        a3 = run_checkpoint(
+            self.decoder3,
+            a4,
+            f3,
+            enabled=self.use_checkpoint
+        )
+
+        aux_depth = self.depth_head(
+            a3,
+            out_size=out_size
+        )
+
+        return aux_depth
+
+
+# ============================================================
+# 15. 局部PSF深度重建网络
+#
+# 完整流程：
+#
+# PSF编码器
+#      ↓
+# 六级局部特征
+#      ├── 可选局部绝对深度辅助预测
+#      ↓
+# DA多尺度ROIAlign
+#      ↓
+# 四级全局局部特征融合
+#      ↓
+# DPT式多尺度解码
+#      ↓
+# 绝对深度预测
+# ============================================================
+
+class LocalPSFDepthNet(nn.Module):
+
+    def __init__(
+        self,
+
+        in_channels=1,
+
+        channels=(32, 64, 128, 192, 256, 384),
+
+        da_channels=(64, 64, 64, 64),
+
+        fusion_levels=(3, 4, 5, 6),
+
+        cnn_depths=(4, 4, 6),
+
+        swin_depths=(4, 4, 4),
+
+        swin_heads=(6, 8, 12),
+
+        window_size=8,
+
+        decoder_widths=(32, 48, 80, 128, 192, 256),
+
+        decoder_depths=(2, 2, 3, 3, 3),
+
+        max_depth=10.0,
+
+        output_mode="sigmoid",
+
+        init_depth=4.0,
+
+        use_aux_depth=False,
+
+        use_checkpoint=True
+    ):
+        super().__init__()
+
+        self.use_checkpoint = use_checkpoint
+
+        self.use_aux_depth = use_aux_depth
+
+        self.fusion_levels = tuple(
+            sorted(set(fusion_levels))
+        )
+
+        if any(
+            i not in (3, 4, 5, 6)
+            for i in self.fusion_levels
+        ):
+            raise ValueError(
+                "fusion_levels只能包含3、4、5、6"
+            )
+
+        # ----------------------------------------------------
+        # 局部PSF编码器
+        # ----------------------------------------------------
+
+        self.psf_encoder = HybridPSFEncoder(
+
+            in_channels=in_channels,
+
+            channels=channels,
+
+            cnn_depths=cnn_depths,
+
+            swin_depths=swin_depths,
+
+            swin_heads=swin_heads,
+
+            window_size=window_size,
+
+            use_checkpoint=use_checkpoint
+        )
+
+        # ----------------------------------------------------
+        # 全局局部多尺度融合模块
+        #
+        # fusion_levels=(3,4,5,6) 四尺度融合
+        # fusion_levels=(4,5,6)   三尺度融合
+        # fusion_levels=(5,6)     两尺度融合
+        # fusion_levels=(6,)      单尺度融合
+        # fusion_levels=()        纯PSF网络
+        # ----------------------------------------------------
+
+        self.fusions = nn.ModuleDict({
+
+            str(i): GlobalLocalFusion(
+
+                local_dim=channels[i - 1],
+
+                global_dim=da_channels[i - 3]
+            )
+
+            for i in self.fusion_levels
+        })
+
+        # ----------------------------------------------------
+        # DPT式多尺度融合解码器
+        # ----------------------------------------------------
+
+        self.decoder = DPTMultiScaleDecoder(
+
+            channels=channels,
+
+            widths=decoder_widths,
+
+            refine_depths=decoder_depths,
+
+            detail_ch=8,
+
+            use_checkpoint=use_checkpoint
+        )
+
+        # ----------------------------------------------------
+        # 最终绝对深度预测头
+        # ----------------------------------------------------
+
+        self.depth_head = MetricDepthHead(
+
+            dim=self.decoder.out_channels,
+
+            max_depth=max_depth,
+
+            output_mode=output_mode,
+
+            init_depth=init_depth
+        )
+
+        # ----------------------------------------------------
+        # 可选PSF辅助深度预测
+        # 关闭后不创建对应参数
+        # ----------------------------------------------------
+
+        if use_aux_depth:
+
+            self.aux_head = LocalAuxDepth(
+
+                channels=channels,
+
+                max_depth=max_depth,
+
+                output_mode=output_mode,
+
+                init_depth=init_depth,
+
+                use_checkpoint=use_checkpoint
+            )
+
+        else:
+
+            self.aux_head = None
+
+    def forward(
+        self,
+
+        patch,
+
+        position,
+
+        global_feats,
+
+        coord,
+
+        image_shape,
+
+        roi_method="roi_align",
+
+        roi_sampling_ratio=2,
+
+        return_aux=True
+    ):
+
+        P = patch.shape[-1]
+
+        # ----------------------------------------------------
+        # 1. 提取纯PSF局部特征
+        # ----------------------------------------------------
+
+        raw_features = self.psf_encoder(
+
+            patch,
+
+            position
+        )
+
+        # raw_features[0] = f1
+        # raw_features[1] = f2
+        # raw_features[2] = f3
+        # raw_features[3] = f4
+        # raw_features[4] = f5
+        # raw_features[5] = f6
+
+        # ----------------------------------------------------
+        # 2. 可选局部绝对深度辅助监督
+        # 必须在融合DA之前进行
+        # ----------------------------------------------------
+
+        aux_depth = None
+
+        if return_aux and self.aux_head is not None:
+
+            aux_depth = self.aux_head(
+
+                raw_features,
+
+                out_size=patch.shape[-2:]
+            )
+
+        # ----------------------------------------------------
+        # 3. 多尺度ROIAlign及特征融合
+        # ----------------------------------------------------
+
+        fused_features = list(raw_features)
+
+        for level in self.fusion_levels:
+
+            local_feat = raw_features[level - 1]
+
+            global_feat = global_feats[level - 3]
+
+            aligned_global_feat = align_global_roi(
+
+                feature=global_feat,
+
+                coord=coord,
+
+                image_shape=image_shape,
+
+                patch_size=P,
+
+                out_size=local_feat.shape[-2:],
+
+                method=roi_method,
+
+                sampling_ratio=roi_sampling_ratio
+            )
+
+            fused_features[level - 1] = run_checkpoint(
+
+                self.fusions[str(level)],
+
+                local_feat,
+
+                aligned_global_feat,
+
+                enabled=self.use_checkpoint
+            )
+
+        # ----------------------------------------------------
+        # 4. 多尺度解码
+        # ----------------------------------------------------
+
+        decoded_feature = self.decoder(
+            fused_features
+        )
+
+        # ----------------------------------------------------
+        # 5. 最终绝对深度预测
+        # ----------------------------------------------------
+
+        depth = self.depth_head(
+            decoded_feature
+        )
+
+        output = {
+
+            "depth": depth
+        }
+
+        if aux_depth is not None:
+
+            output["aux_depth"] = aux_depth
+
+        return output
+
+
+# ============================================================
+# 16. 完整DA2PSFFusion网络
+# ============================================================
+
+class DA2PSFFusion(nn.Module):
+
+    def __init__(
+        self,
+
+        da_model,
+
+        max_depth=10.0,
+
+        in_channels=1,
+
+        patch_size=768,
+
+        overlap=1 / 3,
+
+        freeze_da=False,
+
+        normalize_da=True,
+
+        use_checkpoint=True,
+
+        use_aux_depth=False,
+
+        fusion_levels=(3, 4, 5, 6),
+
+        da_channels=(64, 64, 64, 64),
+
+        da_input_size=(518, 518),
+
+        da_feature_method=None,
+
+        channels=(32, 64, 128, 192, 256, 384),
+
+        cnn_depths=(4, 4, 6),
+
+        swin_depths=(4, 4, 4),
+
+        swin_heads=(6, 8, 12),
+
+        window_size=8,
+
+        decoder_widths=(32, 48, 80, 128, 192, 256),
+
+        decoder_depths=(2, 2, 3, 3, 3),
+
+        output_mode="sigmoid",
+
+        init_depth=4.0,
+
+        roi_method="roi_align",
+
+        roi_sampling_ratio=2,
+
+        fusion_mode="edge",
+
+        fusion_border=128
+    ):
+        super().__init__()
+
+        self.da_model = da_model
+
+        self.max_depth = max_depth
+
+        self.in_channels = in_channels
+
+        self.patch_size = int(patch_size)
+
+        self.overlap = overlap
+
+        self.freeze_da = freeze_da
+
+        self.normalize_da = normalize_da
+
+        self.use_checkpoint = use_checkpoint
+
+        self.use_aux_depth = use_aux_depth
+
+        self.da_channels = da_channels
+
+        self.da_input_size = da_input_size
+
+        self.da_feature_method = da_feature_method
+
+        self.roi_method = roi_method
+
+        self.roi_sampling_ratio = roi_sampling_ratio
+
+        self.fusion_mode = fusion_mode
+
+        self.fusion_border = fusion_border
+
+        self.stride = compute_stride(
+            self.patch_size,
+            self.overlap
+        )
+
+        if roi_method not in [
+            "roi_align",
+            "grid_sample"
+        ]:
+            raise ValueError("roi_method设置错误")
+
+        if fusion_mode not in [
+            "edge",
+            "hann",
+            "uniform"
+        ]:
+            raise ValueError("fusion_mode设置错误")
+
+        if in_channels not in [1, 3]:
+            raise ValueError("in_channels必须为1或3")
+
+        # ----------------------------------------------------
+        # DA冻结或解冻
+        # ----------------------------------------------------
+
+        if self.freeze_da:
+
+            self.da_model.requires_grad_(False)
+
+            self.da_model.eval()
+
+        else:
+
+            self.da_model.requires_grad_(True)
+
+        # ----------------------------------------------------
+        # DA预训练模型归一化参数
+        # 只针对DA分支
+        # ----------------------------------------------------
+
+        self.register_buffer(
+
+            "da_mean",
+
+            torch.tensor(
+                [0.485, 0.456, 0.406]
+            ).view(1, 3, 1, 1),
+
+            persistent=False
+        )
+
+        self.register_buffer(
+
+            "da_std",
+
+            torch.tensor(
+                [0.229, 0.224, 0.225]
+            ).view(1, 3, 1, 1),
+
+            persistent=False
+        )
+
+        # ----------------------------------------------------
+        # PSF局部特征提取、融合、解码网络
+        # ----------------------------------------------------
+
+        self.local_net = LocalPSFDepthNet(
+
+            in_channels=in_channels,
+
+            channels=channels,
+
+            da_channels=da_channels,
+
+            fusion_levels=fusion_levels,
+
+            cnn_depths=cnn_depths,
+
+            swin_depths=swin_depths,
+
+            swin_heads=swin_heads,
+
+            window_size=window_size,
+
+            decoder_widths=decoder_widths,
+
+            decoder_depths=decoder_depths,
+
+            max_depth=max_depth,
+
+            output_mode=output_mode,
+
+            init_depth=init_depth,
+
+            use_aux_depth=use_aux_depth,
+
+            use_checkpoint=use_checkpoint
+        )
+
+    # ========================================================
+    # 16.1 保证冻结DA时始终处于eval状态
+    # ========================================================
+
+    def train(self, mode=True):
+
+        super().train(mode)
+
+        if self.freeze_da:
+
+            self.da_model.eval()
+
+        return self
+
+    # ========================================================
+    # 16.2 输入检查
+    # ========================================================
+
+    def validate_image(self, image):
+
+        if image.ndim != 4:
+
+            raise ValueError(
+                "输入图像必须为[B,C,H,W]"
+            )
+
+        if image.shape[1] != self.in_channels:
+
+            raise ValueError(
+                "输入通道数与网络设置不一致"
+            )
+
+        if min(image.shape[-2:]) < self.patch_size:
+
+            raise ValueError(
+                "原图尺寸不能小于patch_size"
+            )
+
+    # ========================================================
+    # 16.3 DA全局特征提取
+    #
+    # 你的DA模型forward需要返回：
+    #
+    # return path_1, path_2, path_3, path_4
+    #
+    # 或：
+    #
+    # return {
+    #     "path_1": path_1,
+    #     "path_2": path_2,
+    #     "path_3": path_3,
+    #     "path_4": path_4
+    # }
+    #
+    # 无需DA深度预测结果
+    # ========================================================
+
+    def global_forward(self, image):
+
+        # 原始图像直接缩放到518×518
+        # 不改变PSF局部分支输入
+
+        x = F.interpolate(
+
+            image.float(),
+
+            size=self.da_input_size,
+
+            mode="bilinear",
+
+            align_corners=False,
+
+            antialias=True
+        )
+
+        if x.shape[1] == 1:
+
+            x = x.repeat(1, 3, 1, 1)
+
+        # normalize_da=True时，输入应已经具有合理的
+        # [0,1]光强尺度，避免重复进行ImageNet归一化
+
+        if self.normalize_da:
+
+            x = (
+                x - self.da_mean
+            ) / self.da_std
+
+        # 如果DA直接在forward返回四个特征
+        # da_feature_method设置为None
+        #
+        # 如果DA另外定义forward_features等函数
+        # 可以将da_feature_method设为对应函数名称
+
+        if self.da_feature_method is None:
+
+            da_forward = self.da_model
+
+        else:
+
+            da_forward = getattr(
+                self.da_model,
+                self.da_feature_method
+            )
+
+        if self.freeze_da:
+
+            with torch.no_grad():
+
+                features = da_forward(x)
+
+        else:
+
+            # 解冻DA时不能使用no_grad或detach
+
+            features = da_forward(x)
+
+        if isinstance(features, dict):
+
+            features = [
+
+                features["path_1"],
+
+                features["path_2"],
+
+                features["path_3"],
+
+                features["path_4"]
+            ]
+
+        if (
+            not isinstance(features, (tuple, list))
+            or len(features) != 4
+        ):
+
+            raise ValueError(
+                "DA必须返回四级DPT特征"
+                "path_1, path_2, path_3, path_4"
+            )
+
+        for i, feat in enumerate(features):
+
+            if (
+                not torch.is_tensor(feat)
+                or feat.ndim != 4
+                or feat.shape[1] != self.da_channels[i]
+            ):
+
+                raise ValueError(
+                    f"DA第{i+1}级特征尺寸或通道数错误"
+                )
+
+            if i > 0:
+
+                if (
+                    feat.shape[-2] > features[i-1].shape[-2]
+                    or feat.shape[-1] > features[i-1].shape[-1]
+                ):
+
+                    raise ValueError(
+                        "DA特征必须按照高分辨率到低分辨率排列"
+                    )
+
+        return tuple(features)
+
+    # ========================================================
+    # 16.4 单个Patch前向传播
+    #
+    # 保留patch_forward
+    # 训练和整图推理均使用该函数
+    # ========================================================
+
+    def patch_forward(
+        self,
+
+        image,
+
+        global_feats,
+
+        coord,
+
+        H=None,
+
+        W=None,
+
+        return_aux=True
+    ):
+
+        H0, W0 = image.shape[-2:]
+
+        H = H0 if H is None else H
+
+        W = W0 if W is None else W
+
+        if (H, W) != (H0, W0):
+
+            raise ValueError(
+                "H,W必须与原始图像尺寸一致"
+            )
+
+        y, x = map(int, coord)
+
+        P = self.patch_size
+
+        if not (
+            0 <= y <= H - P
+            and 0 <= x <= W - P
+        ):
+
+            raise ValueError(
+                f"Patch坐标越界：{(y,x)}，"
+                f"图像尺寸：{(H,W)}"
+            )
+
+        # 原图直接裁剪，不进行Padding
+
+        patch = image[
+            :, :,
+            y:y + P,
+            x:x + P
+        ]
+
+        # 构建对应原始视场的归一化坐标
+
+        position = make_position(
+
+            patch,
+
+            y,
+
+            x,
+
+            H,
+
+            W
+        )
+
+        # 局部编码 + DA融合 + 多尺度解码
+
+        output = self.local_net(
+
+            patch=patch,
+
+            position=position,
+
+            global_feats=global_feats,
+
+            coord=(y, x),
+
+            image_shape=(H, W),
+
+            roi_method=self.roi_method,
+
+            roi_sampling_ratio=self.roi_sampling_ratio,
+
+            return_aux=return_aux
+        )
+
+        output["coord"] = (y, x)
+
+        output["image_shape"] = (H, W)
+
+        return output
+
+    # ========================================================
+    # 16.5 多个独立Patch训练
+    #
+    # patch_coords示例：
+    #
+    # [
+    #     (0, 0),
+    #     (512, 1536),
+    #     (1024, 2048),
+    #     (2048, 3072)
+    # ]
+    #
+    # 不要求相邻
+    # 不要求成对
+    # 每次Patch数量由Dataset决定
+    #
+    # 同一张图的一次forward_patches中，
+    # DA全局特征只提取一次
+    # ========================================================
+
+    def forward_patches(
+        self,
+        image,
+        patch_coords
+    ):
+
+        self.validate_image(image)
+
+        B, C, H, W = image.shape
+
+        if B != 1:
+
+            raise ValueError(
+                "多Patch训练请设置batch_size=1"
+            )
+
+        if torch.is_tensor(patch_coords):
+
+            # 支持[1,K,2]和[K,2]
+
+            if (
+                patch_coords.ndim == 3
+                and patch_coords.shape[0] == 1
+            ):
+
+                patch_coords = patch_coords[0]
+
+            patch_coords = patch_coords.tolist()
+
+        patch_coords = list(patch_coords)
+
+        if len(patch_coords) == 0:
+
+            raise ValueError(
+                "至少需要一个Patch坐标"
+            )
+
+        if any(len(c) != 2 for c in patch_coords):
+
+            raise ValueError(
+                "坐标格式应为[(y,x),...]"
+            )
+
+        # 纯PSF消融实验时跳过DA计算
+
+        if len(self.local_net.fusion_levels) > 0:
+
+            global_feats = self.global_forward(
+                image
+            )
+
+        else:
+
+            global_feats = None
+
+        outputs = []
+
+        for coord in patch_coords:
+
+            output = self.patch_forward(
+
+                image=image,
+
+                global_feats=global_feats,
+
+                coord=coord,
+
+                H=H,
+
+                W=W,
+
+                return_aux=True
+            )
+
+            outputs.append(output)
+
+        return outputs
+
+    # ========================================================
+    # 16.6 构建整图推理融合权重
+    #
+    # edge：
+    # 中心区域权重为1，边缘逐渐衰减
+    #
+    # hann：
+    # 二维Hann窗
+    #
+    # uniform：
+    # 普通平均
+    # ========================================================
+
+    def build_blend_weight(self, device):
+
+        P = self.patch_size
+
+        if self.fusion_mode == "uniform":
+
+            return torch.ones(
+
+                1, 1, P, P,
+
+                device=device,
+
+                dtype=torch.float32
+            )
+
+        elif self.fusion_mode == "hann":
+
+            win = torch.hann_window(
+
+                P,
+
+                periodic=False,
+
+                device=device,
+
+                dtype=torch.float32
+
+            ).clamp_min(0.05)
+
+        elif self.fusion_mode == "edge":
+
+            border = min(
+
+                max(int(self.fusion_border), 0),
+
+                P // 2
+            )
+
+            win = torch.ones(
+
+                P,
+
+                device=device,
+
+                dtype=torch.float32
+            )
+
+            if border > 0:
+
+                t = torch.linspace(
+
+                    0,
+
+                    1,
+
+                    border,
+
+                    device=device,
+
+                    dtype=torch.float32
+                )
+
+                ramp = (
+                    0.05
+                    + 0.95 * (
+                        1.0 - torch.cos(math.pi * t)
+                    ) / 2.0
+                )
+
+                win[:border] = ramp
+
+                win[-border:] = ramp.flip(0)
+
+        else:
+
+            raise ValueError(
+                "不支持的Patch融合方式"
+            )
+
+        weight = (
+            win[:, None]
+            * win[None, :]
+        )
+
+        weight = weight.view(
+            1, 1, P, P
+        )
+
+        return weight
+
+    # ========================================================
+    # 16.7 整图推理
+    #
+    # 输入：[B,1,3672,5496]
+    # 输出：[B,1,3672,5496]
+    #
+    # 最后一行、最后一列向内裁剪
+    # 无Padding
+    # 不使用F.fold
+    # 不保留全部Patch计算图
+    # 推理阶段关闭局部辅助深度预测
+    # ========================================================
+
+    @torch.no_grad()
+    def forward(self, image):
+
+        if self.training:
+
+            raise RuntimeError(
+                "整图推理前请调用model.eval()，"
+                "训练请使用model.forward_patches()"
+            )
+
+        self.validate_image(image)
+
+        B, C, H, W = image.shape
+
+        P = self.patch_size
+
+        S = self.stride
+
+        coords = get_tile_coords(
+
+            H,
+
+            W,
+
+            P,
+
+            S
+        )
+
+        # DA整张图只提取一次
+
+        if len(self.local_net.fusion_levels) > 0:
+
+            global_feats = self.global_forward(
+                image
+            )
+
+        else:
+
+            global_feats = None
+
+        weight = self.build_blend_weight(
+            image.device
+        )
+
+        depth_sum = torch.zeros(
+
+            B, 1, H, W,
+
+            device=image.device,
+
+            dtype=torch.float32
+        )
+
+        weight_sum = torch.zeros(
+
+            1, 1, H, W,
+
+            device=image.device,
+
+            dtype=torch.float32
+        )
+
+        for y, x in coords:
+
+            output = self.patch_forward(
+
+                image=image,
+
+                global_feats=global_feats,
+
+                coord=(y, x),
+
+                H=H,
+
+                W=W,
+
+                return_aux=False
+            )
+
+            depth = output["depth"]
+
+            depth_sum[
+                :, :,
+                y:y + P,
+                x:x + P
+            ] += depth.float() * weight
+
+            weight_sum[
+                :, :,
+                y:y + P,
+                x:x + P
+            ] += weight
+
+        depth = depth_sum / (
+            weight_sum.clamp_min(1e-6)
+        )
+
+        return depth
+
+
+# ============================================================
+# 17. 网络参数量统计
+# ============================================================
+
+def count_parameters(module):
+
+    if module is None:
+        return 0
+
+    return sum(
+        p.numel()
+        for p in module.parameters()
+    )
+
+
+def print_model_parameters(model):
+
+    local = model.local_net
+
+    print("=" * 60)
+
+    print(
+        "DA全局网络：",
+        f"{count_parameters(model.da_model) / 1e6:.3f} M"
+    )
+
+    print(
+        "PSF局部编码器：",
+        f"{count_parameters(local.psf_encoder) / 1e6:.3f} M"
+    )
+
+    print(
+        "全局局部融合模块：",
+        f"{count_parameters(local.fusions) / 1e6:.3f} M"
+    )
+
+    print(
+        "DPT多尺度解码器：",
+        f"{count_parameters(local.decoder) / 1e6:.3f} M"
+    )
+
+    print(
+        "最终深度预测头：",
+        f"{count_parameters(local.depth_head) / 1e6:.3f} M"
+    )
+
+    print(
+        "局部辅助深度预测：",
+        f"{count_parameters(local.aux_head) / 1e6:.3f} M"
+    )
+
+    print(
+        "网络总参数量：",
+        f"{count_parameters(model) / 1e6:.3f} M"
+    )
+
+    trainable = sum(
+        p.numel()
+        for p in model.parameters()
+        if p.requires_grad
+    )
+
+    print(
+        "可训练参数量：",
+        f"{trainable / 1e6:.3f} M"
+    )
+
+    print("=" * 60)
+
+
+# ============================================================
+# 18. main.py中的网络初始化示例
+# ============================================================
+
+"""
+model_da = DepthAnythingV2(
+    **model_configs["vits"]
+)
+
+model_da.load_state_dict(
+    torch.load(
+        "checkpoints/depth_anything_v2_vits.pth",
+        map_location="cpu"
+    )
+)
+
+
+net = DA2PSFFusion(
+
+    da_model=model_da,
+
+    max_depth=10.0,
+
+    in_channels=1,
+
+    patch_size=768,
+
+    overlap=1 / 3,
+
+    freeze_da=False,
+
+    normalize_da=True,
+
+    use_checkpoint=True,
+
+    # 是否开启纯PSF局部绝对深度辅助预测
+
+    use_aux_depth=True,
+
+    # DA融合的尺度
+
+    fusion_levels=(3, 4, 5, 6),
+
+    # DA2 ViT-S输出的四个DPT特征通道
+
+    da_channels=(64, 64, 64, 64),
+
+    da_input_size=(518, 518),
+
+    # DA直接返回四级特征时设置为None
+
+    da_feature_method=None,
+
+    # PSF编码器参数
+
+    channels=(32, 64, 128, 192, 256, 384),
+
+    cnn_depths=(4, 4, 6),
+
+    swin_depths=(4, 4, 4),
+
+    swin_heads=(6, 8, 12),
+
+    window_size=8,
+
+    # DPT式解码器参数
+
+    decoder_widths=(32, 48, 80, 128, 192, 256),
+
+    decoder_depths=(2, 2, 3, 3, 3),
+
+    # 深度输出方式
+
+    output_mode="sigmoid",
+
+    init_depth=4.0,
+
+    # 全局特征空间对齐
+
+    roi_method="roi_align",
+
+    roi_sampling_ratio=2,
+
+    # 整图推理拼接权重
+
+    fusion_mode="edge",
+
+    fusion_border=128
+)
+
+model = net.to(device)
+
+print_model_parameters(model)
+"""
+
+
+# ============================================================
+# 19. trainer.py中的训练调用示例
+#
+# outputs为多个独立Patch构成的list
+#
+# outputs[i]["depth"]
+# outputs[i]["coord"]
+# outputs[i]["image_shape"]
+#
+# 开启辅助预测后额外包含：
+#
+# outputs[i]["aux_depth"]
+#
+# 以下假设现有loss2仍然返回五项损失，
+# 且loss2支持单个Patch字典输入
+# ============================================================
+
+"""
+model.train()
+
+optimizer.zero_grad(set_to_none=True)
+
+images = image.to(
+    device,
+    non_blocking=True
+)
+
+depths = depth.to(
+    device,
+    non_blocking=True
+)
+
+# 保留现有平场校正流程
+# 注意检查平场分母是否存在异常小值
+
+images = images / pingchang
+
+patch_coords = coords[0].tolist()
+
+
+# ------------------------------------------------------------
+# BF16混合精度前向传播
+# ------------------------------------------------------------
+
+with torch.autocast(
+    device_type="cuda",
+    dtype=torch.bfloat16
+):
+
+    outputs = model.forward_patches(
+        images,
+        patch_coords
+    )
+
+
+# ------------------------------------------------------------
+# FP32损失
+# ------------------------------------------------------------
+
+loss = 0
+
+loss_depth_mean = 0
+
+loss_grad_mean = 0
+
+loss_aux_mean = 0
+
+# 辅助监督权重，建议从0.2开始实验
+
+w_aux = 0.2
+
+
+with torch.autocast(
+    device_type="cuda",
+    enabled=False
+):
+
+    for output in outputs:
+
+        output["depth"] = output["depth"].float()
+
+        loss_total, loss_depth, loss_grad, _, _ = loss2(
+            output,
+            depths.float()
+        )
+
+        # 可选纯PSF辅助深度监督
+
+        if "aux_depth" in output:
+
+            y, x = output["coord"]
+
+            aux_pred = output["aux_depth"].float()
+
+            h, w = aux_pred.shape[-2:]
+
+            gt_patch = depths[
+                :, :,
+                y:y + h,
+                x:x + w
+            ].float()
+
+            valid = (
+                torch.isfinite(gt_patch)
+                & (gt_patch >= 0.5)
+                & (gt_patch <= 9.0)
+            )
+
+            # 根据实际有效标注范围修改上述mask
+
+            aux_error = torch.where(
+                valid,
+                (
+                    aux_pred
+                    - torch.nan_to_num(gt_patch)
+                ).abs(),
+                torch.zeros_like(aux_pred)
+            )
+
+            loss_aux = (
+                aux_error.sum()
+                / valid.sum().clamp_min(1)
+            )
+
+            loss_total = (
+                loss_total
+                + w_aux * loss_aux
+            )
+
+            loss_aux_mean += loss_aux.detach()
+
+        loss = loss + loss_total
+
+        loss_depth_mean += loss_depth.detach()
+
+        loss_grad_mean += loss_grad.detach()
+
+
+loss = loss / len(outputs)
+
+loss_depth_mean = loss_depth_mean / len(outputs)
+
+loss_grad_mean = loss_grad_mean / len(outputs)
+
+loss_aux_mean = loss_aux_mean / len(outputs)
+
+
+# ------------------------------------------------------------
+# 反向传播
+# ------------------------------------------------------------
+
+loss.backward()
+
+torch.nn.utils.clip_grad_norm_(
+    model.parameters(),
+    max_norm=1.0
+)
+
+optimizer.step()
+
+scheduler.step()
+"""
+
+
+# ============================================================
+# 20. evaluate.py中的整图推理示例
+# ============================================================
+
+"""
+model.eval()
+
+with torch.no_grad():
+
+    with torch.autocast(
+        device_type="cuda",
+        dtype=torch.bfloat16
+    ):
+
+        pred_depth = model(images)
+
+
+print(pred_depth.shape)
+
+# torch.Size([1, 1, 3672, 5496])
+
+
+# 整图推理时，即使use_aux_depth=True，
+# 也只使用最终融合深度预测，
+# 不额外计算局部辅助深度。
+"""
