@@ -1,0 +1,143 @@
+class PatchBatchDataset(MyDataset):
+
+    def __init__(
+        self,
+        img_path,
+        target_path,
+        patch_size=768,
+        overlap=1 / 6,
+        patches_per_step=6,
+        coverage_epochs=3,
+        image_shape=(3672, 5496),
+        seed=2020
+    ):
+        super().__init__(img_path, target_path)
+
+        assert patch_size > 0 and patch_size % 32 == 0
+        assert 0 <= overlap < 1
+        assert patches_per_step >= 1
+        assert coverage_epochs >= 1
+
+        self.patch_size = patch_size
+        self.overlap = overlap
+        self.patches_per_step = patches_per_step
+        self.coverage_epochs = coverage_epochs
+        self.image_shape = image_shape
+        self.seed = seed
+
+        self.stride = max(
+            32,
+            round(patch_size * (1 - overlap) / 32) * 32
+        )
+
+        # 固定分块坐标，只计算一次
+        self.coords = get_tile_coords(
+            image_shape[0],
+            image_shape[1],
+            self.patch_size,
+            self.stride
+        )
+
+        self.num_patches = len(self.coords)
+
+        assert self.coverage_epochs <= self.num_patches
+
+        # 共享epoch，使persistent_workers=True也能正常工作
+        self._epoch = torch.zeros(
+            (), dtype=torch.long
+        ).share_memory_()
+
+    def set_epoch(self, epoch):
+
+        self._epoch.fill_(epoch)
+
+    def get_bounds(self, epoch):
+
+        phase = epoch % self.coverage_epochs
+
+        start = (
+            self.num_patches * phase
+            // self.coverage_epochs
+        )
+
+        end = (
+            self.num_patches * (phase + 1)
+            // self.coverage_epochs
+        )
+
+        return start, end
+
+    def steps_per_epoch(self, epoch):
+
+        start, end = self.get_bounds(epoch)
+
+        num_selected = end - start
+
+        groups_per_image = (
+            num_selected + self.patches_per_step - 1
+        ) // self.patches_per_step
+
+        return len(self.image_files) * groups_per_image
+
+    def __len__(self):
+
+        return self.steps_per_epoch(
+            int(self._epoch.item())
+        )
+
+    def __getitem__(self, index):
+
+        epoch = int(self._epoch.item())
+
+        cycle = epoch // self.coverage_epochs
+
+        start, end = self.get_bounds(epoch)
+
+        num_selected = end - start
+
+        groups_per_image = (
+            num_selected + self.patches_per_step - 1
+        ) // self.patches_per_step
+
+        image_idx = index // groups_per_image
+        group_idx = index % groups_per_image
+
+        # 同一个覆盖周期内，使用相同随机排列
+        coords = self.coords.copy()
+
+        rng = random.Random(
+            f"{self.seed}_{image_idx}_{cycle}"
+        )
+
+        rng.shuffle(coords)
+
+        # 选择当前epoch应该训练的1/3块
+        selected_coords = coords[start:end]
+
+        # 将本轮块进一步划分为多个step
+        group_start = group_idx * self.patches_per_step
+
+        group_end = group_start + self.patches_per_step
+
+        patch_coords = selected_coords[
+            group_start:group_end
+        ]
+
+        image, target = super().__getitem__(image_idx)
+
+        assert image.shape[-2:] == self.image_shape
+        assert target.shape[-2:] == self.image_shape
+
+        patch_coords = torch.tensor(
+            patch_coords,
+            dtype=torch.long
+        )
+
+        return image, target, patch_coords
+
+
+        for epoch in range(args.num_epoch):
+
+    train_set.set_epoch(epoch)
+
+    # 原来的train函数
