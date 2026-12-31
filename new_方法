@@ -1,0 +1,124 @@
+class PatchBatchDataset(MyDataset):
+
+    def __init__(
+        self,
+        img_path,
+        target_path,
+        patch_size=768,
+        overlap=1 / 6,
+        patches_per_step=8
+    ):
+        super().__init__(img_path, target_path)
+
+        assert patch_size > 0 and patch_size % 32 == 0
+        assert 0 <= overlap < 1
+        assert patches_per_step >= 1
+
+        self.patch_size = patch_size
+        self.overlap = overlap
+        self.patches_per_step = patches_per_step
+
+        self.stride = max(
+            32,
+            round(patch_size * (1 - overlap) / 32) * 32
+        )
+
+    def __getitem__(self, index):
+
+        # 继承原来的图像读取及预处理
+        image, target = super().__getitem__(index)
+
+        H, W = image.shape[-2:]
+
+        # 原来的固定分块方式
+        coords = get_tile_coords(
+            H,
+            W,
+            self.patch_size,
+            self.stride
+        )
+
+        # 随机选取K个不同的块
+        selected_coords = random.sample(
+            coords,
+            min(self.patches_per_step, len(coords))
+        )
+
+        patch_coords = torch.tensor(
+            selected_coords,
+            dtype=torch.long
+        )
+
+        return image, target, patch_coords
+
+
+
+        def forward_patches(self, image, coords):
+
+    B, C, H, W = image.shape
+
+    global_feats = self.global_forward(image)
+
+    outputs = []
+
+    for y, x in coords:
+
+        depth, _, _ = self.patch_forward(
+            image,
+            global_feats,
+            (y, x),
+            H, W
+        )
+
+        outputs.append({
+            "depth": depth,
+            "coord": (y, x),
+            "image_shape": (H, W)
+        })
+
+    return outputs
+
+
+    patch_coords = coords[0].tolist()
+
+with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+
+    outputs = model.forward_patches(
+        images,
+        patch_coords
+    )
+
+
+    loss = 0
+
+for output in outputs:
+
+    loss_total, loss_depth, loss_grad, loss_dc, loss_fc = \
+        loss2(output, depths)
+
+    loss = loss + loss_total
+
+loss = loss / len(outputs)
+
+loss.backward()
+optimizer.step()
+scheduler.step()
+
+train_set = PatchBatchDataset(
+    trainY_data_path,
+    trainDepth_data_path,
+    patch_size=args.patch_size,
+    overlap=args.patch_overlap,
+    patches_per_step=8
+)
+
+train_loader = DataLoader(
+    train_set,
+    batch_size=1,
+    shuffle=True,
+    drop_last=False,
+    pin_memory=True,
+    num_workers=2,
+    prefetch_factor=2,
+    persistent_workers=True
+)
